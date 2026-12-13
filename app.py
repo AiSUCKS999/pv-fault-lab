@@ -1372,6 +1372,12 @@ span[data-baseweb="tag"] {{border-radius:0 !important; background:var(--line) !i
 .cnt {{font-size:12px; color:var(--ink); border-left:2px solid var(--acc); padding-left:8px;}}
 .tot {{font-size:11px; color:var(--mute); letter-spacing:.1em; text-align:right; border-top:1px solid var(--line); padding-top:4px; margin:2px 0 6px;}}
 [data-testid="stPills"] button, div[data-testid="stButtonGroup"] button[kind^="pills"] {{border-radius:0 !important; font-size:11.5px;}}
+[role="tablist"] {{gap:4px;}}
+[role="tab"] {{background:transparent; border:1px solid var(--line) !important; padding:4px 14px !important;}}
+[role="tab"] p {{color:var(--ink) !important; font-size:11.5px !important; letter-spacing:.12em; text-transform:uppercase;}}
+[role="tab"][aria-selected="true"] {{background:var(--acc) !important; border-color:var(--acc) !important;}}
+[role="tab"][aria-selected="true"] p {{color:#14140f !important;}}
+[data-testid="stExpander"] summary p {{font-size:11px !important; letter-spacing:.12em; text-transform:uppercase; color:var(--acc) !important;}}
 .stNumberInput input {{padding-top:2px !important; padding-bottom:2px !important; min-height:30px;}}
 </style>""", unsafe_allow_html=True)
 
@@ -1454,7 +1460,6 @@ with left:
             pid = st.selectbox("Photo", [c_["id"] for c_ in cat], key="pid",
                                format_func=lambda i: next(c_["name"] for c_ in cat if c_["id"] == i))
             scene = load_real_scene(pid)
-            st.caption("Real photos keep their own layout and 72-cell modules (6×12, 166 mm cells).")
         else:
             pid = "generative"
             loc = st.selectbox("Site", list(LOCATIONS), key="loc", format_func=lambda k: LOCATIONS[k][0])
@@ -1525,24 +1530,24 @@ with left:
         span_mode = st.segmented_control("Span", ["Inspection", "Auto"], key="span") or "Inspection"
         box = st.toggle("Mark faults in the preview", key="box")
 
-        sec("04 · SCREEN & APRILTAG")
-        st.selectbox("Screen", list(SCREENS), key="screen", on_change=on_screen)
-        custom = ss.screen == "Custom"
-        g1, g2 = st.columns(2)
-        g1.number_input("Width (m)", 0.05, 50.0, key="scr_w", step=0.01, format="%.3f", disabled=not custom)
-        g2.number_input("Height (m)", 0.05, 20.0, key="scr_h", step=0.01, format="%.3f", disabled=not custom)
-        g1.number_input("Pixels X", 320, 16384, key="scr_rx", step=1, disabled=not custom)
-        g2.number_input("Pixels Y", 200, 16384, key="scr_ry", step=1, disabled=not custom)
-        disp = (float(ss.scr_w), float(ss.scr_h), int(ss.scr_rx), int(ss.scr_ry))
-        tag_on = st.toggle("AprilTag 36h11 · ID 0", key="tag_on")
-        tag_max = round(100 * disp[1] * 0.8 * 8 / 12, 1)
-        if ss.tag_cm > tag_max:
-            ss.tag_cm = tag_max
-        st.number_input("Tag size (cm, black square edge)", 0.5, float(tag_max), key="tag_cm", step=0.5,
-                        disabled=not tag_on)
+        with st.expander(f"Screen & AprilTag · {ss.screen}"):
+            st.selectbox("Screen", list(SCREENS), key="screen", on_change=on_screen)
+            custom = ss.screen == "Custom"
+            g1, g2 = st.columns(2)
+            g1.number_input("Width (m)", 0.05, 50.0, key="scr_w", step=0.01, format="%.3f", disabled=not custom)
+            g2.number_input("Height (m)", 0.05, 20.0, key="scr_h", step=0.01, format="%.3f", disabled=not custom)
+            g1.number_input("Pixels X", 320, 16384, key="scr_rx", step=1, disabled=not custom)
+            g2.number_input("Pixels Y", 200, 16384, key="scr_ry", step=1, disabled=not custom)
+            disp = (float(ss.scr_w), float(ss.scr_h), int(ss.scr_rx), int(ss.scr_ry))
+            tag_on = st.toggle("AprilTag 36h11 · ID 0", key="tag_on")
+            tag_max = round(100 * disp[1] * 0.8 * 8 / 12, 1)
+            if ss.tag_cm > tag_max:
+                ss.tag_cm = tag_max
+            st.number_input("Tag size (cm, black square edge)", 0.5, float(tag_max), key="tag_cm", step=0.5,
+                            disabled=not tag_on)
 
-        sec("05 · SCENARIO FILE")
-        st.file_uploader("Load scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
+        with st.expander("Load a saved scenario"):
+            st.file_uploader("Load scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
 
 gain = 1.0
 lut = IRONBOW if palette == "Ironbow" else GREY
@@ -1582,26 +1587,29 @@ top.markdown(
     unsafe_allow_html=True)
 
 with mid:
-    st.markdown(f"<div class='mh'><span>A · THERMAL — PREVIEW{' (MARKS NOT ON SCREEN)' if box else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
-                f"SPAN {lo:.1f}–{hi:.1f} °C · {palette.upper()}</span></div>", unsafe_allow_html=True)
-    st.image(th_show, width="stretch")
     meta = {"scene": scene_name, "mode": mode, "seed": int(ss.seed), "layout_seed": int(ss.lseed), "scenario": scen,
             "healthy": len(infos) == 0, "palette": palette, "span_C": [round(lo, 2), round(hi, 2)]}
     ann = full_ground_truth(scene, A, gsd, infos, th.shape, meta, geo, gain)
-    st.markdown(f"<div class='mh'><span>B · SCREEN OUTPUT — EXACTLY WHAT FULL SCREEN SHOWS</span><span>{disp[2]}×{disp[3]} PX · "
-                f"{disp[0]:g} × {disp[1]:g} M</span></div>", unsafe_allow_html=True)
-    prev = screen if screen.shape[1] <= 2400 else cv2.resize(screen, (2400, int(2400 * screen.shape[0] / screen.shape[1])),
-                                                              interpolation=cv2.INTER_AREA)
-    st.image(prev, width="stretch")
     fullscreen_button(screen)
     d1, d2 = st.columns(2)
     d1.download_button("⬇ Ground truth + images (.zip)", data=export_zip(th, R, screen, ann, scenario),
                        file_name=f"pvlab_{pid}_seed{ss.seed}.zip", mime="application/zip", width="stretch")
     d2.download_button("⬇ Save scenario (.json)", data=json.dumps(scenario, indent=1),
                        file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch")
-    with st.expander("C · RGB — same scene"):
+    t_th, t_sc, t_rgb, t_b = st.tabs(["Thermal", "Screen output", "RGB", "Batch export"])
+    with t_th:
+        st.markdown(f"<div class='mh'><span>PREVIEW{' · MARKS NOT ON SCREEN' if box else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
+                    f"SPAN {lo:.1f}–{hi:.1f} °C</span></div>", unsafe_allow_html=True)
+        st.image(th_show, width="stretch")
+    with t_sc:
+        st.markdown(f"<div class='mh'><span>WHAT FULL SCREEN SHOWS · THERMAL + TAG</span><span>{disp[2]}×{disp[3]} PX · "
+                    f"{disp[0]:g} × {disp[1]:g} M</span></div>", unsafe_allow_html=True)
+        prev = screen if screen.shape[1] <= 2400 else cv2.resize(screen, (2400, int(2400 * screen.shape[0] / screen.shape[1])),
+                                                                  interpolation=cv2.INTER_AREA)
+        st.image(prev, width="stretch")
+    with t_rgb:
         st.image(marks_only(R) if box else R, width="stretch")
-    with st.expander("D · BATCH EXPORT — many images + annotations"):
+    with t_b:
         b1, b2, b3 = st.columns(3)
         n_b = b1.number_input("Images", 1, 200, 20)
         src_b = b2.selectbox("Scenes", ["Current scene", "All real farms", "Generative (random layouts)", "Mixed"])
@@ -1692,8 +1700,8 @@ with mid:
         if ss.get("batch_zip"):
             st.download_button(f"⬇ {ss.batch_name} ({len(ss.batch_zip) / 1e6:.1f} MB)", data=ss.batch_zip,
                                file_name=ss.batch_name, mime="application/zip", width="stretch")
-    if scen == "One" and plan and st.toggle("Compare all causes on this module", value=False):
-        cols = st.columns(5)
+    if scen == "One" and plan and t_th.toggle("Compare all causes on this module", value=False):
+        cols = t_th.columns(5)
         for j, cl in enumerate(available):
             (Tg, _, _, Ag, pvg), _ = simulate(bank, scene, int(ss.seed), [(target, cl, severity)], gain)
             l2, h2 = agc(Tg, pvg, span_mode)
@@ -1706,58 +1714,59 @@ with right:
         st.markdown(f"<div class='legend' style='background:linear-gradient(90deg,{grad})'></div>"
                     f"<div class='ll'><span>{lo:.0f} °C</span><span>{(lo + hi) / 2:.0f}</span><span>{hi:.0f} °C</span></div>",
                     unsafe_allow_html=True)
-        sec("FAULT RECORD")
-        if len(infos) > 1:
-            by = {}
-            for f_ in infos:
-                by.setdefault(f_["target"], []).append(f_)
-            rows_ = "".join(
-                f"<tr><td>{mods[t_]['id']}<br><span style='color:var(--acc)'>{len(fs_)} fault{'s' if len(fs_) > 1 else ''}</span></td><td>"
-                + "<br>".join(f"{short(f_['cls'])} · <span style='color:var(--acc)'>{f_['severity'][0]} +{f_['amp']:.1f} K</span>"
-                              for f_ in fs_) + "</td></tr>" for t_, fs_ in by.items())
-            st.markdown(f"<div class='ll' style='margin-bottom:6px'><span>{len(infos)} faults on {len(by)} panels</span></div>"
-                        f"<table class='rec'>{rows_}</table>", unsafe_allow_html=True)
-        elif infos:
-            fault, sev_ = info["cls"], info["severity"]
-            note = SEVERITY_NOTE.get(fault, {}).get(sev_)
-            vis = "<span class='tag on'>VISIBLE IN RGB</span>" if info.get("rgb") else "<span class='tag'>THERMAL ONLY</span>"
+        q1, q2, q3, q4 = st.tabs(["Faults", "Farm", "Screen", "Zoom"])
+        with q1:
+            if len(infos) > 1:
+                by = {}
+                for f_ in infos:
+                    by.setdefault(f_["target"], []).append(f_)
+                rows_ = "".join(
+                    f"<tr><td>{mods[t_]['id']}<br><span style='color:var(--acc)'>{len(fs_)} fault{'s' if len(fs_) > 1 else ''}</span></td><td>"
+                    + "<br>".join(f"{short(f_['cls'])} · <span style='color:var(--acc)'>{f_['severity'][0]} +{f_['amp']:.1f} K</span>"
+                                  for f_ in fs_) + "</td></tr>" for t_, fs_ in by.items())
+                st.markdown(f"<div class='ll' style='margin-bottom:6px'><span>{len(infos)} faults on {len(by)} panels</span></div>"
+                            f"<table class='rec'>{rows_}</table>", unsafe_allow_html=True)
+            elif infos:
+                fault, sev_ = info["cls"], info["severity"]
+                note = SEVERITY_NOTE.get(fault, {}).get(sev_)
+                vis = "<span class='tag on'>VISIBLE IN RGB</span>" if info.get("rgb") else "<span class='tag'>THERMAL ONLY</span>"
+                st.markdown(
+                    "<table class='rec'>"
+                    f"<tr><td>CAUSE</td><td>{NICE[fault]}</td></tr>"
+                    f"<tr><td>MODULE</td><td>{m['id']}</td></tr>"
+                    f"<tr><td>SEVERITY</td><td>{sev_.upper()}" + (f"<br><span style='color:var(--mute)'>{note}</span>" if note else "") + "</td></tr>"
+                    f"<tr><td>ΔT</td><td class='a'>+{info['amp']:.1f} K</td></tr>"
+                    f"<tr><td>VIEW</td><td>{REPRESENTATION[fault]}</td></tr>"
+                    f"<tr><td>REF</td><td>{SOURCE[fault]}</td></tr>"
+                    f"<tr><td>PHOTO</td><td>{vis}</td></tr></table>", unsafe_allow_html=True)
+            else:
+                st.markdown("<table class='rec'><tr><td>FARM</td><td>healthy · no faults</td></tr></table>", unsafe_allow_html=True)
+        with q2:
+            inv_ = ann["inventory"]
+            lay_ = ", ".join(f"{n_}× {l_}" for l_, n_ in sorted(inv_["array_layouts"].items(), key=lambda t: -t[1]))
             st.markdown(
                 "<table class='rec'>"
-                f"<tr><td>CAUSE</td><td>{NICE[fault]}</td></tr>"
-                f"<tr><td>MODULE</td><td>{m['id']}</td></tr>"
-                f"<tr><td>SEVERITY</td><td>{sev_.upper()}" + (f"<br><span style='color:var(--mute)'>{note}</span>" if note else "") + "</td></tr>"
-                f"<tr><td>ΔT</td><td class='a'>+{info['amp']:.1f} K</td></tr>"
-                f"<tr><td>VIEW</td><td>{REPRESENTATION[fault]}</td></tr>"
-                f"<tr><td>REF</td><td>{SOURCE[fault]}</td></tr>"
-                f"<tr><td>PHOTO</td><td>{vis}</td></tr></table>", unsafe_allow_html=True)
-        else:
-            st.markdown("<table class='rec'><tr><td>FARM</td><td>healthy · no faults</td></tr></table>", unsafe_allow_html=True)
-        sec("FARM INVENTORY")
-        inv_ = ann["inventory"]
-        lay_ = ", ".join(f"{n_}× {l_}" for l_, n_ in sorted(inv_["array_layouts"].items(), key=lambda t: -t[1]))
-        st.markdown(
-            "<table class='rec'>"
-            f"<tr><td>FARM ROWS</td><td>{inv_['farm_rows']}</td></tr>"
-            f"<tr><td>ARRAYS</td><td>{inv_['arrays']}<br><span style='color:var(--mute)'>{lay_} modules</span></td></tr>"
-            f"<tr><td>MODULES</td><td>{inv_['modules']}" + (f"<br><span style='color:var(--mute)'>+{inv_['modules_partial_edge']} cut by edge</span>" if inv_['modules_partial_edge'] else "") + "</td></tr>"
-            f"<tr><td>CELLS</td><td>{inv_['cells']:,}<br><span style='color:var(--mute)'>{inv_['cells_per_module']} / module ({inv_['cell_grid']}, {CELL_M * 1000:.0f} mm)</span></td></tr>"
-            f"<tr><td>SITE</td><td>{inv_['site_size_m'][0]:.0f} × {inv_['site_size_m'][1]:.0f} m · {gsd * 100:.1f} cm/px</td></tr>"
-            f"<tr><td>FAULTY</td><td class='a'>{ann['n_faulty_modules']} modules · {ann['n_faults']} faults</td></tr></table>",
-            unsafe_allow_html=True)
-        sec("ON THE SCREEN · PHYSICAL SIZE")
-        ph = ann["display"]
-        cm = lambda v: f"{v * 100:.1f} cm" if v < 1 else f"{v:.2f} m"
-        st.markdown(
-            "<table class='rec'>"
-            f"<tr><td>SCALE</td><td class='a'>{ph['scale_ratio']}</td></tr>"
-            f"<tr><td>PIXEL</td><td>{ph['screen_pixel_mm'][0]:.2f} × {ph['screen_pixel_mm'][1]:.2f} mm</td></tr>"
-            f"<tr><td>FARM</td><td>{cm(ph['site_on_screen_m'][0])} × {cm(ph['site_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['site_real_m'][0]:.0f} × {ph['site_real_m'][1]:.0f} m</span></td></tr>"
-            f"<tr><td>MODULE</td><td>{cm(ph['module_on_screen_m'][0])} × {cm(ph['module_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['module_real_m'][0]:.2f} × {ph['module_real_m'][1]:.2f} m</span></td></tr>"
-            f"<tr><td>CELL</td><td>{ph['cell_on_screen_m'] * 1000:.1f} mm · {ph['cell_on_screen_px'][0]:.1f} px</td></tr>"
-            + (f"<tr><td>APRILTAG</td><td>{cm(ph['tag_on_screen_m'])} · {ph['tag_on_screen_px'][0]:.0f} px<br><span style='color:var(--mute)'>= {ph['tag_real_equiv_m']:.2f} m in the real farm</span></td></tr>" if tag_on else "")
-            + "</table>", unsafe_allow_html=True)
-        if ph["cell_on_screen_px"][0] < 3:
-            st.caption("⚠ under 3 screen px per cell: cell-level faults will not be resolvable on this screen.")
-        sec(f"ZOOM · {m['id']}")
-        st.image(zoom(th, A, m, out_h=320), width="stretch")
-        st.image(zoom(R, A, m, out_h=320), width="stretch")
+                f"<tr><td>FARM ROWS</td><td>{inv_['farm_rows']}</td></tr>"
+                f"<tr><td>ARRAYS</td><td>{inv_['arrays']}<br><span style='color:var(--mute)'>{lay_} modules</span></td></tr>"
+                f"<tr><td>MODULES</td><td>{inv_['modules']}" + (f"<br><span style='color:var(--mute)'>+{inv_['modules_partial_edge']} cut by edge</span>" if inv_['modules_partial_edge'] else "") + "</td></tr>"
+                f"<tr><td>CELLS</td><td>{inv_['cells']:,}<br><span style='color:var(--mute)'>{inv_['cells_per_module']} / module ({inv_['cell_grid']}, {CELL_M * 1000:.0f} mm)</span></td></tr>"
+                f"<tr><td>SITE</td><td>{inv_['site_size_m'][0]:.0f} × {inv_['site_size_m'][1]:.0f} m · {gsd * 100:.1f} cm/px</td></tr>"
+                f"<tr><td>FAULTY</td><td class='a'>{ann['n_faulty_modules']} modules · {ann['n_faults']} faults</td></tr></table>",
+                unsafe_allow_html=True)
+        with q3:
+            ph = ann["display"]
+            cm = lambda v: f"{v * 100:.1f} cm" if v < 1 else f"{v:.2f} m"
+            st.markdown(
+                "<table class='rec'>"
+                f"<tr><td>SCALE</td><td class='a'>{ph['scale_ratio']}</td></tr>"
+                f"<tr><td>PIXEL</td><td>{ph['screen_pixel_mm'][0]:.2f} × {ph['screen_pixel_mm'][1]:.2f} mm</td></tr>"
+                f"<tr><td>FARM</td><td>{cm(ph['site_on_screen_m'][0])} × {cm(ph['site_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['site_real_m'][0]:.0f} × {ph['site_real_m'][1]:.0f} m</span></td></tr>"
+                f"<tr><td>MODULE</td><td>{cm(ph['module_on_screen_m'][0])} × {cm(ph['module_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['module_real_m'][0]:.2f} × {ph['module_real_m'][1]:.2f} m</span></td></tr>"
+                f"<tr><td>CELL</td><td>{ph['cell_on_screen_m'] * 1000:.1f} mm · {ph['cell_on_screen_px'][0]:.1f} px</td></tr>"
+                + (f"<tr><td>APRILTAG</td><td>{cm(ph['tag_on_screen_m'])} · {ph['tag_on_screen_px'][0]:.0f} px<br><span style='color:var(--mute)'>= {ph['tag_real_equiv_m']:.2f} m in the real farm</span></td></tr>" if tag_on else "")
+                + "</table>", unsafe_allow_html=True)
+            if ph["cell_on_screen_px"][0] < 3:
+                st.caption("⚠ under 3 screen px per cell: cell-level faults will not be resolvable on this screen.")
+        with q4:
+            st.image(zoom(th, A, m, out_h=320), width="stretch")
+            st.image(zoom(R, A, m, out_h=320), width="stretch")
