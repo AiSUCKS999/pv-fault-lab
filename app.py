@@ -1559,27 +1559,6 @@ def on_screen():
     ss.tag_cm = TAG_DEFAULT_CM.get(ss.screen, 5.0)
 
 
-def load_scenario():
-    up = ss.get("scn_file")
-    if up is None:
-        return
-    try:
-        d = json.loads(up.getvalue().decode("utf-8"))
-        d = d.get("scenario", d)
-        for k in UI_KEYS:
-            if k in d.get("ui", {}):
-                ss[k] = d["ui"][k]
-        ss.seed, ss.lseed = int(d["seed"]), int(d["layout_seed"])
-        ss.fixed_plan, ss.fixed_name = d["plan"], up.name
-    except Exception as e:                                           # wrong file: say so, change nothing else
-        ss.fixed_name = f"ERROR: {e}"
-        ss.fixed_plan = None
-
-
-def clear_loaded():
-    ss.fixed_plan, ss.fixed_name = None, ""
-
-
 def sec(t):
     st.markdown(f"<div class='sec'>{t}</div>", unsafe_allow_html=True)
 
@@ -1656,15 +1635,6 @@ with left:
             else:
                 plan = []
                 st.caption("No faults anywhere: for counting false positives.")
-            if ss.fixed_plan is not None:                              # a loaded scenario wins over the controls
-                plan = plan_from_json(ss.fixed_plan, mods)
-                st.markdown(f"<div class='cnt'>LOADED · {ss.fixed_name} · {len(plan)} fault(s), exact seed</div>",
-                            unsafe_allow_html=True)
-                st.button("✕ Use the controls again", on_click=clear_loaded, width="stretch")
-            elif ss.fixed_name.startswith("ERROR"):
-                st.error(ss.fixed_name)
-            with st.popover("⇪ Load saved scenario", width="stretch"):
-                st.file_uploader("Scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
             if plan:
                 fault, target = plan[0][1], plan[0][0]
 
@@ -1744,8 +1714,8 @@ with mid:
             "healthy": len(infos) == 0, "palette": palette, "span_C": [round(lo, 2), round(hi, 2)]}
     ann = full_ground_truth(scene, A, gsd, infos, th.shape, meta, geo, gain)
     c1, c2 = st.columns(2)
-    box = c1.toggle("Fault boxes (preview)", key="box")
-    box_fs = c2.toggle("Boxes in full screen too (checking only)", key="box_fs")
+    box = c1.toggle("Fault boxes", key="box")
+    box_fs = c2.toggle("Fault boxes in full screen", key="box_fs")
     th_show = marks_only(th) if box else th
     fullscreen_button(marks_screen(screen) if box_fs and infos else screen)
     d1, d2 = st.columns(2)
@@ -1755,10 +1725,8 @@ with mid:
     d2.download_button("⬇ Save scenario (.json)", data=json.dumps(scenario, indent=1),
                        file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch",
                        on_click="ignore")
-    t_th, t_sc, t_rgb, t_b = st.tabs(["Thermal", "Screen output", "RGB", "Batch export"])
+    t_th, t_sc, t_rgb = st.tabs(["Thermal", "Screen output", "RGB"])
     with t_th:
-        st.markdown(f"<div class='mh'><span>PREVIEW{' · BOXES NOT ON SCREEN' if box and not box_fs else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
-                    f"SPAN {lo:.1f}–{hi:.1f} °C</span></div>", unsafe_allow_html=True)
         st.image(th_show, width="stretch", output_format="JPEG")
     with t_sc:
         st.markdown(f"<div class='mh'><span>WHAT FULL SCREEN SHOWS · THERMAL + TAG</span><span>{disp[2]}×{disp[3]} PX · "
@@ -1768,102 +1736,6 @@ with mid:
         st.image(prev, width="stretch", output_format="JPEG")
     with t_rgb:
         st.image(marks_only(R) if box else R, width="stretch", output_format="JPEG")
-    with t_b:
-        b1, b2, b3 = st.columns(3)
-        n_b = b1.number_input("Images", 1, 200, 20)
-        src_b = b2.selectbox("Scenes", ["Current scene", "All real farms", "Generative (random layouts)", "Mixed"])
-        w_b = b3.selectbox("Image width (px)", [1280, 1600, 2400], index=0)
-        b1, b2, b3 = st.columns(3)
-        fmin, fmax = b1.slider("Faults per image", 0, 30, (1, 8))
-        hfrac = b2.slider("Healthy images (%)", 0, 100, 10)
-        sev_b = b3.selectbox("Severity", ["Mixed", "Low", "Medium", "High"])
-        types_b = st.multiselect("Fault types", available, default=available, format_func=short, key="types_b")
-        b1, b2, b3 = st.columns(3)
-        seed_b = b1.number_input("Batch seed", 0, 10_000_000, 1000)
-        scr_b = b2.toggle("Also screen frames (+ tag)", value=False)
-        fmt_b = b3.selectbox("Format", ["jpg", "png"])
-        if scr_b and n_b > 40:
-            st.caption("Screen frames are large: limited to 40 images per batch online.")
-            n_b = 40
-        if st.button("▶ Generate batch", width="stretch"):
-            import io, zipfile, csv, time
-            ss.pop("batch_zip", None)                                 # free the previous batch first
-            t0 = time.time()
-            bar = st.progress(0.0, text="rendering…")
-            buf = io.BytesIO()
-            man = io.StringIO()
-            mw_ = csv.writer(man)
-            mw_.writerow(["file", "scene", "seed", "layout_seed", "n_faults", "healthy", "classes"])
-            reals = [c_["id"] for c_ in photo_catalog()]
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                for i in range(int(n_b)):
-                    rb = np.random.default_rng(int(seed_b) * 1000 + i)
-                    kind = {"Current scene": "cur", "All real farms": "real", "Generative (random layouts)": "gen"}.get(
-                        src_b, "real" if rb.random() < 0.5 else "gen")
-                    if kind == "real" and (CW, CH) != (6, 12):
-                        kind = "gen"                                # real photos are 72-cell only
-                    ui_ = {}
-                    lseed_i = int(ss.lseed)
-                    if kind == "cur":
-                        sc, sname = scene, scene_name
-                        ui_ = dict(scenario["ui"])
-                    elif kind == "real":
-                        p_ = reals[i % len(reals)]
-                        sc, sname = load_real_scene(p_), p_
-                        ui_ = {"mode": "Real farm", "pid": p_}
-                    elif kind == "gen":
-                        lseed_i = int(rb.integers(1_000_000))
-                        g_ = dict(loc=list(LOCATIONS)[int(rb.integers(len(LOCATIONS)))], rows=int(rb.integers(1, 7)),
-                                  apr=int(rb.integers(1, 7)), style=LAYOUT_STYLES[int(rb.integers(len(LAYOUT_STYLES)))],
-                                  mrows=int(rb.integers(1, 3)), mcols=int(rb.choice([2, 3, 4])), irregular=bool(rb.random() < 0.5))
-                        sc = gen_scene_raw(g_["loc"], g_["rows"], g_["apr"], lseed_i, g_["irregular"], g_["style"],
-                                           g_["mrows"], g_["mcols"], (CW, CH), CELL_M)
-                        sname = f"gen_{g_['loc']}_{g_['rows']}x{g_['apr']}"
-                        ui_ = dict(mode="Generative", grid=ss.grid, cellsz=ss.cellsz, **g_)
-                    sel = [j for j, m_ in enumerate(sc["mods"]) if not m_.get("partial")]
-                    seed_i = int(rb.integers(1_000_000))
-                    healthy_i = rb.random() < hfrac / 100 or fmax == 0
-                    nf = 0 if healthy_i else int(rb.integers(max(1, fmin), max(1, fmax) + 1))
-                    plan_i = [] if nf == 0 else random_plan(np.random.default_rng(seed_i + 17), sel, nf,
-                                                            types_b or available, sev_b)
-                    (Tb, Rb, gb, Ab, pvb), inf_b = simulate(bank, sc, seed_i, plan_i, gain, out_w=int(w_b))
-                    l_, h_ = agc(Tb, pvb, span_mode)
-                    thb = colorize(Tb, l_, h_, lut)
-                    scb, geob = compose_screen(thb, pvb, disp, float(ss.tag_cm), tag_on)
-                    meta_b = {"scene": sname, "mode": ui_.get("mode"), "seed": seed_i, "layout_seed": lseed_i,
-                              "scenario": "batch", "healthy": nf == 0, "palette": palette, "span_C": [round(l_, 2), round(h_, 2)]}
-                    an = full_ground_truth(sc, Ab, gb, inf_b, thb.shape, meta_b, geob, gain)
-                    name = f"{i:04d}_{sname}_s{seed_i}"
-                    ext = "." + fmt_b
-                    z.writestr(f"images/{name}{ext}", enc_img(thb, ext, 95))
-                    z.writestr(f"labels/{name}.txt", yolo_lines([(f["class_id"], f["fault_bbox_px"]) for f in an["faults"]],
-                                                                thb.shape[1], thb.shape[0]))
-                    z.writestr(f"annotations/{name}.json", json.dumps(an))
-                    z.writestr(f"scenarios/{name}.json", json.dumps(
-                        {"tool": "PV Fault Lab", "version": 2, "scene": sname, "seed": seed_i, "layout_seed": lseed_i,
-                         "plan": plan_to_json(plan_i, sc["mods"]), "ui": {**{k: scenario["ui"][k] for k in
-                         ("palette", "span", "screen", "scr_w", "scr_h", "scr_rx", "scr_ry", "tag_on", "tag_cm") if k in scenario["ui"]},
-                         **ui_, "scen": "RNG" if nf else "Healthy"}}, indent=1))
-                    if scr_b:
-                        sbx = []
-                        for f in an["faults"]:
-                            p = np.array(f["bbox"]["screen_px"])
-                            sbx.append((f["class_id"], [p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]))
-                        z.writestr(f"screen/images/{name}{ext}", enc_img(scb, ext, 95))
-                        z.writestr(f"screen/labels/{name}.txt", yolo_lines(sbx, scb.shape[1], scb.shape[0]))
-                    mw_.writerow([name + ext, sname, seed_i, lseed_i, nf, int(nf == 0),
-                                  " ".join(sorted({c for _, c, _ in plan_i}))])
-                    bar.progress((i + 1) / int(n_b), text=f"{i + 1}/{int(n_b)} · {time.time() - t0:.0f} s")
-                z.writestr("classes.txt", "\n".join(CLASSES) + "\n")
-                z.writestr("data.yaml", "path: .\ntrain: images\nval: images\nnames:\n" +
-                           "".join(f"  {k}: {c}\n" for k, c in enumerate(CLASSES)))
-                z.writestr("manifest.csv", man.getvalue())
-            ss.batch_zip = buf.getvalue()
-            ss.batch_name = f"pvlab_batch_{int(seed_b)}_{int(n_b)}.zip"
-        if ss.get("batch_zip"):
-            st.download_button(f"⬇ {ss.batch_name} ({len(ss.batch_zip) / 1e6:.1f} MB)", data=ss.batch_zip,
-                               file_name=ss.batch_name, mime="application/zip", width="stretch",
-                               on_click="ignore")
     if scen == "One" and plan and t_th.toggle("Compare all causes on this module", value=False):
         cols = t_th.columns(5)
         for j, cl in enumerate(available):
