@@ -103,7 +103,7 @@ JBOX = np.exp(-(((_x - MW / 2) / (CELL * 1.1)) ** 2 + ((_y - CELL * 1.0) / (CELL
 
 # ---------------------------------------------------------------- helpers
 def smooth_noise(rng, h, w, sigma):
-    n = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), sigma)
+    n = cv2.GaussianBlur(rng.standard_normal((h, w), dtype=np.float32), (0, 0), sigma)
     return n / (n.std() + 1e-6)
 
 
@@ -240,7 +240,7 @@ def load_real_scene(pid):
     return _load_real_scene(pid, os.path.getmtime(f_), os.path.getmtime(os.path.join(PHOTOS, pid + ".json")), SCENE_VER)
 
 
-@st.cache_resource(max_entries=4)
+@st.cache_resource(max_entries=2)
 def _load_real_scene(pid, _m1, _m2, _ver):
     rgb = cv2.cvtColor(cv2.imread(os.path.join(PHOTOS, pid + ".jpg")), cv2.COLOR_BGR2RGB)
     meta = json.load(open(os.path.join(PHOTOS, pid + ".json"), encoding="utf-8"))
@@ -347,8 +347,13 @@ def module_photo(img):
     return np.vstack([full[:top * CELL], full[(12 - (CH - top)) * CELL:]])
 
 
-@st.cache_resource(max_entries=6)
+@st.cache_resource(max_entries=2)
 def gen_scene(location, rows, arrays_per_row, lseed, irregular=True, style="Separate arrays", mod_rows=2, mod_cols=2,
+              grid=(6, 12), cell_m=0.166, _ver=None):
+    return gen_scene_raw(location, rows, arrays_per_row, lseed, irregular, style, mod_rows, mod_cols, grid, cell_m)
+
+
+def gen_scene_raw(location, rows, arrays_per_row, lseed, irregular=True, style="Separate arrays", mod_rows=2, mod_cols=2,
               grid=(6, 12), cell_m=0.166, _ver=None):
     """Old-tool layouts: 1-6 rows x 1-6 arrays (tables) per row. A table is mod_rows x mod_cols landscape modules
     (single row = 1 module high, double row = 2). Styles: separate arrays, continuous rows (tables edge to edge),
@@ -671,7 +676,13 @@ def to_K(t):
 
 def apparent(T, eps, t_refl=T_SKY):
     """Temperature a broadband LWIR camera reads: emitted + reflected sky (Stefan-Boltzmann weighting)."""
-    return (eps * to_K(T) ** 4 + (1 - eps) * to_K(t_refl) ** 4) ** 0.25 - 273.15
+    T = np.asarray(T, np.float32)
+    eps = np.asarray(eps, np.float32)
+    k = np.float32(273.15)
+    out = ((T + k) / np.float32(100)) ** 4                              # scaled to stay well inside float32
+    out *= eps
+    out += (1 - eps) * np.float32(((t_refl + 273.15) / 100) ** 4)
+    return np.float32(100) * out ** np.float32(0.25) - k
 
 
 def module_physical(rng, m, healthy, fault_field=None, amp=0.0):
@@ -723,9 +734,14 @@ def render_scene(scene, rng, bank, faults, gain, seed, out_w=2400):
     pv = eps < 0.9
     # camera look: optics blur, detector noise, fixed-pattern noise, vignetting
     Tc = cv2.GaussianBlur(Ta.astype(np.float32), (0, 0), 0.9)
-    yy, xx = np.mgrid[0:out_h, 0:out_w]
-    Tc -= 0.5 * (((xx - out_w / 2) / (out_w / 2)) ** 2 + ((yy - out_h / 2) / (out_h / 2)) ** 2) / 2
-    Tc += rng.normal(0, 0.05, (out_h, out_w)) + rng.normal(0, 0.03, (1, out_w)) + rng.normal(0, 0.015, (out_h, 1))
+    del Ta
+    xv = (((np.arange(out_w, dtype=np.float32) - out_w / 2) / (out_w / 2)) ** 2)[None, :]
+    yv = (((np.arange(out_h, dtype=np.float32) - out_h / 2) / (out_h / 2)) ** 2)[:, None]
+    Tc -= 0.25 * xv
+    Tc -= 0.25 * yv                                                          # vignetting
+    Tc += 0.05 * rng.standard_normal((out_h, out_w), dtype=np.float32)
+    Tc += (0.03 * rng.standard_normal((1, out_w))).astype(np.float32)
+    Tc += (0.015 * rng.standard_normal((out_h, 1))).astype(np.float32)
     R = cv2.resize(scene["rgb_f"], (out_w, out_h), interpolation=cv2.INTER_AREA if k > 1 else cv2.INTER_CUBIC)
     return Tc.astype(np.float32), R, gsd, A, pv
 
@@ -1733,23 +1749,25 @@ with mid:
     th_show = marks_only(th) if box else th
     fullscreen_button(marks_screen(screen) if box_fs and infos else screen)
     d1, d2 = st.columns(2)
-    d1.download_button("⬇ Ground truth + images (.zip)", data=export_zip(th, R, screen, ann, scenario),
-                       file_name=f"pvlab_{pid}_seed{ss.seed}.zip", mime="application/zip", width="stretch")
+    d1.download_button("⬇ Ground truth + images (.zip)", data=lambda: export_zip(th, R, screen, ann, scenario),
+                       file_name=f"pvlab_{pid}_seed{ss.seed}.zip", mime="application/zip", width="stretch",
+                       on_click="ignore")
     d2.download_button("⬇ Save scenario (.json)", data=json.dumps(scenario, indent=1),
-                       file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch")
+                       file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch",
+                       on_click="ignore")
     t_th, t_sc, t_rgb, t_b = st.tabs(["Thermal", "Screen output", "RGB", "Batch export"])
     with t_th:
         st.markdown(f"<div class='mh'><span>PREVIEW{' · BOXES NOT ON SCREEN' if box and not box_fs else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
                     f"SPAN {lo:.1f}–{hi:.1f} °C</span></div>", unsafe_allow_html=True)
-        st.image(th_show, width="stretch")
+        st.image(th_show, width="stretch", output_format="JPEG")
     with t_sc:
         st.markdown(f"<div class='mh'><span>WHAT FULL SCREEN SHOWS · THERMAL + TAG</span><span>{disp[2]}×{disp[3]} PX · "
                     f"{disp[0]:g} × {disp[1]:g} M</span></div>", unsafe_allow_html=True)
         prev = screen if screen.shape[1] <= 2400 else cv2.resize(screen, (2400, int(2400 * screen.shape[0] / screen.shape[1])),
                                                                   interpolation=cv2.INTER_AREA)
-        st.image(prev, width="stretch")
+        st.image(prev, width="stretch", output_format="JPEG")
     with t_rgb:
-        st.image(marks_only(R) if box else R, width="stretch")
+        st.image(marks_only(R) if box else R, width="stretch", output_format="JPEG")
     with t_b:
         b1, b2, b3 = st.columns(3)
         n_b = b1.number_input("Images", 1, 200, 20)
@@ -1764,8 +1782,12 @@ with mid:
         seed_b = b1.number_input("Batch seed", 0, 10_000_000, 1000)
         scr_b = b2.toggle("Also screen frames (+ tag)", value=False)
         fmt_b = b3.selectbox("Format", ["jpg", "png"])
+        if scr_b and n_b > 40:
+            st.caption("Screen frames are large: limited to 40 images per batch online.")
+            n_b = 40
         if st.button("▶ Generate batch", width="stretch"):
             import io, zipfile, csv, time
+            ss.pop("batch_zip", None)                                 # free the previous batch first
             t0 = time.time()
             bar = st.progress(0.0, text="rendering…")
             buf = io.BytesIO()
@@ -1794,8 +1816,8 @@ with mid:
                         g_ = dict(loc=list(LOCATIONS)[int(rb.integers(len(LOCATIONS)))], rows=int(rb.integers(1, 7)),
                                   apr=int(rb.integers(1, 7)), style=LAYOUT_STYLES[int(rb.integers(len(LAYOUT_STYLES)))],
                                   mrows=int(rb.integers(1, 3)), mcols=int(rb.choice([2, 3, 4])), irregular=bool(rb.random() < 0.5))
-                        sc = gen_scene(g_["loc"], g_["rows"], g_["apr"], lseed_i, g_["irregular"], g_["style"],
-                                       g_["mrows"], g_["mcols"], (CW, CH), CELL_M, SCENE_VER)
+                        sc = gen_scene_raw(g_["loc"], g_["rows"], g_["apr"], lseed_i, g_["irregular"], g_["style"],
+                                           g_["mrows"], g_["mcols"], (CW, CH), CELL_M)
                         sname = f"gen_{g_['loc']}_{g_['rows']}x{g_['apr']}"
                         ui_ = dict(mode="Generative", grid=ss.grid, cellsz=ss.cellsz, **g_)
                     sel = [j for j, m_ in enumerate(sc["mods"]) if not m_.get("partial")]
@@ -1840,7 +1862,8 @@ with mid:
             ss.batch_name = f"pvlab_batch_{int(seed_b)}_{int(n_b)}.zip"
         if ss.get("batch_zip"):
             st.download_button(f"⬇ {ss.batch_name} ({len(ss.batch_zip) / 1e6:.1f} MB)", data=ss.batch_zip,
-                               file_name=ss.batch_name, mime="application/zip", width="stretch")
+                               file_name=ss.batch_name, mime="application/zip", width="stretch",
+                               on_click="ignore")
     if scen == "One" and plan and t_th.toggle("Compare all causes on this module", value=False):
         cols = t_th.columns(5)
         for j, cl in enumerate(available):
@@ -1909,5 +1932,12 @@ with right:
             if ph["cell_on_screen_px"][0] < 3:
                 st.caption("⚠ under 3 screen px per cell: cell-level faults will not be resolvable on this screen.")
         with q4:
-            st.image(zoom(th, A, m, out_h=320), width="stretch")
-            st.image(zoom(R, A, m, out_h=320), width="stretch")
+            st.image(zoom(th, A, m, out_h=320), width="stretch", output_format="JPEG")
+            st.image(zoom(R, A, m, out_h=320), width="stretch", output_format="JPEG")
+
+try:                                                                   # big temporary arrays fragment the heap:
+    import gc, ctypes                                                  # give freed memory back to the OS (Linux)
+    gc.collect()
+    ctypes.CDLL("libc.so.6").malloc_trim(0)
+except Exception:
+    pass
