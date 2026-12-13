@@ -32,14 +32,19 @@ GEN = os.path.join(HERE, "gen") if os.path.isdir(os.path.join(HERE, "gen")) else
 BGS = os.path.join(GEN, "backgrounds") if os.path.isdir(os.path.join(GEN, "backgrounds")) else GEN
 SCENE_VER = 9          # bump when scene preparation changes, so cached scenes are rebuilt
 
-# canonical module: portrait 1.0 m x 2.0 m, 6 x 12 cells, 8.3 mm per pixel
-CELL, CW, CH, FR = 20, 6, 12, 4
+# canonical module: portrait, CW x CH cells, 20 px per cell. Real farm photos are 72-cell (6 x 12, 166 mm cells);
+# Generative mode can also build 60-cell modules and other cell sizes (chosen in the UI, read here on every rerun).
+GRIDS = {"6x12 · 72-cell": (6, 12), "6x10 · 60-cell": (6, 10)}
+CELL_SIZES = {"166 mm (M6)": 0.166, "156.75 mm (M2)": 0.15675, "182 mm (M10)": 0.182}
+_GEN = st.session_state.get("mode", "Real farm") == "Generative"
+CELL, FR = 20, 4
+CW, CH = GRIDS.get(st.session_state.get("grid"), (6, 12)) if _GEN else (6, 12)
 MW, MH = CW * CELL, CH * CELL
-MOD_LONG_M = 2.0
+CELL_M = CELL_SIZES.get(st.session_state.get("cellsz"), 0.166) if _GEN else 0.166   # cell edge, metres
+MOD_LONG_M = round(CH * CELL_M + 0.01, 3)          # 72-cell, 166 mm: 2.0 m
 
 # camera
 CAM_W, CAM_H, HFOV_DEG, SS = 640, 512, 50.0, 2
-CELL_M = 0.166                     # cell edge, metres (IEC TS 62446-3 asks for >= 5 px across a cell)
 T_SKY, T_AMB = -10.0, 34.0
 EPS_GLASS, EPS_FRAME, EPS_GROUND = 0.86, 0.65, 0.95
 
@@ -329,10 +334,25 @@ LOCATIONS = {  # the old tool's five generative sites; safe region = where array
 }
 
 
-@st.cache_resource(max_entries=4)
-def gen_scene(location, rows, arrays_per_row, lseed, irregular=True, _ver=None):
-    """Old-tool layouts: 1-6 rows x 1-6 arrays per row, every array a 2x2 group of modules.
-    Modules are real module photos (image_11) laid on the old tool's site backgrounds."""
+LAYOUT_STYLES = ["Separate arrays", "Continuous rows", "Left / right blocks", "Unequal row lengths"]
+
+
+def module_photo(img):
+    """A real 72-cell module photo fitted to the current cell grid without squashing cells:
+    fewer cell rows = keep the top and bottom halves (frame and junction-box end stay), drop the middle."""
+    full = cv2.resize(img, (CW * CELL, 12 * CELL), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    if CH == 12:
+        return full
+    top = CH // 2
+    return np.vstack([full[:top * CELL], full[(12 - (CH - top)) * CELL:]])
+
+
+@st.cache_resource(max_entries=6)
+def gen_scene(location, rows, arrays_per_row, lseed, irregular=True, style="Separate arrays", mod_rows=2, mod_cols=2,
+              grid=(6, 12), cell_m=0.166, _ver=None):
+    """Old-tool layouts: 1-6 rows x 1-6 arrays (tables) per row. A table is mod_rows x mod_cols landscape modules
+    (single row = 1 module high, double row = 2). Styles: separate arrays, continuous rows (tables edge to edge),
+    left/right blocks with a central aisle, unequal row lengths. Modules are real module photos on the site background."""
     real_mods, _ = gen_assets()
     name, fname, (sx0, sy0, sx1, sy1) = LOCATIONS[location]
     bg = cv2.cvtColor(cv2.imread(os.path.join(BGS, fname)), cv2.COLOR_BGR2RGB)
@@ -342,47 +362,64 @@ def gen_scene(location, rows, arrays_per_row, lseed, irregular=True, _ver=None):
     rgb = bg.astype(np.float32)
     rng = np.random.default_rng(lseed)
     rx0, ry0, rx1, ry1 = sx0 * W, sy0 * H, sx1 * W, sy1 * H
-    # landscape modules (2 m x 1 m), array = 2 x 2 modules
-    gap_r = 0.03
-    pitch_x, pitch_y = 1.45, 2.1                                      # array spacing (x) and row spacing for shadows (y)
-    mh = min((rx1 - rx0) / (arrays_per_row * pitch_x * (4 + gap_r)), (ry1 - ry0) / (rows * pitch_y * (2 + gap_r)))
-    mh = min(mh, 0.045 * W)                                           # keep small layouts at a realistic scale
-    mw, g = 2 * mh, gap_r * mh
-    aw, ah = 2 * mw + g, 2 * mh + g
-    tot_w = arrays_per_row * aw * pitch_x - aw * (pitch_x - 1)
-    tot_h = rows * ah * pitch_y - ah * (pitch_y - 1)
-    ox = (rx0 + rx1) / 2 - tot_w / 2
-    oy = (ry0 + ry1) / 2 - tot_h / 2
+    # layout in units of one module height (mh = 1); modules are landscape: long side along x
+    mw, g = CH / CW, 0.03
+    aw, ah = mod_cols * mw + (mod_cols - 1) * g, mod_rows * 1.0 + (mod_rows - 1) * g
+    row_pitch = ah + max(1.1, 1.1 * ah)                                  # aisle between farm rows
+    sep = {"Separate arrays": 0.45 * aw, "Continuous rows": g, "Left / right blocks": g,
+           "Unequal row lengths": 0.45 * aw}[style]
+    n_row = [arrays_per_row] * rows
+    if style == "Unequal row lengths" and arrays_per_row > 1:
+        n_row = [int(rng.integers(max(1, arrays_per_row // 2), arrays_per_row + 1)) for _ in range(rows)]
+        n_row[int(rng.integers(rows))] = arrays_per_row                  # at least one full-length row
+    tables = []                                                          # (row, array no., x, y) in units
+    for r_ in range(rows):
+        ry = r_ * row_pitch + (rng.normal(0, 0.05 * ah) if irregular else 0)
+        rshift = rng.normal(0, 0.15 * aw) if (irregular and style != "Separate arrays") else 0
+        x = 0.0
+        for a_ in range(n_row[r_]):
+            if style == "Left / right blocks" and a_ == (arrays_per_row + 1) // 2 and arrays_per_row > 1:
+                x += max(2.5, 0.6 * aw)                                  # central aisle between the blocks
+            jx = rng.normal(0, 0.06 * aw) if (irregular and style == "Separate arrays") else 0
+            jy = rng.normal(0, 0.05 * ah) if (irregular and style == "Separate arrays") else 0
+            stagger = 0.35 * aw if (irregular and style == "Separate arrays" and r_ % 2) else 0
+            tables.append((r_, a_, x + jx + stagger + rshift, ry + jy))
+            x += aw + sep
+    xs = np.array([t[2] for t in tables]); ys = np.array([t[3] for t in tables])
+    ux0, uy0, ux1, uy1 = xs.min(), ys.min(), xs.max() + aw, ys.max() + ah
+    mh = min((rx1 - rx0) / (ux1 - ux0), (ry1 - ry0) / (uy1 - uy0), 0.045 * W)   # px per unit
+    ox = (rx0 + rx1) / 2 - (ux0 + ux1) / 2 * mh
+    oy = (ry0 + ry1) / 2 - (uy0 + uy1) / 2 * mh
     sh = np.zeros((H, W), np.float32)
     mods = []
     order = rng.permutation(len(real_mods))
     k = 0
-    for r_ in range(rows):
-        for a_ in range(arrays_per_row):
-            jx = rng.normal(0, 0.06 * aw) if irregular else 0
-            jy = rng.normal(0, 0.05 * ah) if irregular else 0
-            stagger = (0.35 * aw if (irregular and r_ % 2) else 0)
-            ax = ox + a_ * aw * pitch_x + jx + stagger * (1 if tot_w + stagger < rx1 - rx0 else 0)
-            ay = oy + r_ * ah * pitch_y + jy
-            cv2.rectangle(sh, (int(ax + 0.10 * aw), int(ay + 0.25 * ah)), (int(ax + aw * 1.12), int(ay + ah * 1.28)), 1, -1)
-            for mr in range(2):
-                for mc in range(2):
-                    x, y = ax + mc * (mw + g), ay + mr * (mh + g)
-                    q = np.float32([[x, y], [x + mw, y], [x + mw, y + mh], [x, y + mh]])
-                    q = np.roll(q, -1, axis=0)                        # landscape: canonical long side along x
-                    mods.append({"quad": q.tolist(), "row": r_ + 1, "col": a_ * 2 + mc + 1, "ncols": arrays_per_row * 2,
-                                 "array": f"R{r_ + 1}A{a_ + 1}", "id": f"R{r_ + 1} A{a_ + 1} M{mr * 2 + mc + 1}",
-                                 "partial": False, "_img": real_mods[order[k % len(order)]]})
-                    k += 1
-    sh = cv2.GaussianBlur(sh, (0, 0), max(2.0, 0.06 * ah))
+    for r_, a_, tx, ty in tables:
+        ax, ay = ox + tx * mh, oy + ty * mh
+        AW, AH = aw * mh, ah * mh
+        cv2.rectangle(sh, (int(ax + 0.10 * AW), int(ay + 0.25 * AH)), (int(ax + AW * 1.03), int(ay + AH * 1.28)), 1, -1)
+        for mr in range(mod_rows):
+            for mc in range(mod_cols):
+                x, y = ax + mc * (mw + g) * mh, ay + mr * (1 + g) * mh
+                q = np.float32([[x, y], [x + mw * mh, y], [x + mw * mh, y + mh], [x, y + mh]])
+                q = np.roll(q, -1, axis=0)                               # landscape: canonical long side along x
+                mods.append({"quad": q.tolist(), "row": r_ + 1, "col": a_ * mod_cols + mc + 1, "mrow": mr + 1,
+                             "ncols": n_row[r_] * mod_cols, "array": f"R{r_ + 1}A{a_ + 1}",
+                             "id": f"R{r_ + 1} A{a_ + 1} M{mr * mod_cols + mc + 1}",
+                             "partial": False, "_img": real_mods[order[k % len(order)]]})
+                k += 1
+    sh = cv2.GaussianBlur(sh, (0, 0), max(2.0, 0.06 * ah * mh))
     rgb *= (1 - 0.5 * sh)[..., None]
-    finish_scene(np.zeros((H, W, 3), np.uint8), mods)               # homographies for placing the photos
+    finish_scene(np.zeros((H, W, 3), np.uint8), mods)                   # homographies for placing the photos
     target = real_mods.reshape(-1, 3).mean(0) * rng.uniform(0.95, 1.04)
-    for m in mods:                                                    # one site = one lighting
-        img = cv2.resize(m.pop("_img"), (MW, MH), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    for m in mods:                                                       # one site = one lighting
+        img = module_photo(m.pop("_img"))
         img = img - img.mean((0, 1)) + target * rng.uniform(0.98, 1.02)
         warp_into(rgb, img, m)
-    return finish_scene(np.clip(rgb, 0, 255).astype(np.uint8), mods)
+    out = finish_scene(np.clip(rgb, 0, 255).astype(np.uint8), mods)
+    out["layout"] = dict(style=style, rows=rows, arrays_per_row=arrays_per_row, arrays_in_each_row=n_row,
+                         table_modules=[mod_rows, mod_cols])
+    return out
 
 
 # ---------------------------------------------------------------- fault in module coordinates
@@ -705,11 +742,27 @@ def agc(T, pv=None, mode="Inspection"):
     return float(np.percentile(T, 0.3)), float(np.percentile(T, 99.97)) + 0.5
 
 
-def mark(img, A, m, color=(80, 255, 140)):
+MARK = (0, 235, 255)          # cyan: stands out on Ironbow (black-purple-orange-white) and on white-hot
+
+
+def mark(img, A, m, color=MARK, label=None):
     q = np.float32(m["quad"]).reshape(-1, 1, 2)
     p = cv2.perspectiveTransform(q, np.linalg.inv(A)).reshape(-1, 2)
     out = img.copy()
-    cv2.polylines(out, [np.int32(np.round(p))], True, color, 2, cv2.LINE_AA)
+    H, W = out.shape[:2]
+    s = max(1.0, W / 1400)
+    pad = 3 * s
+    x0, y0 = int(p[:, 0].min() - pad), int(p[:, 1].min() - pad)
+    x1, y1 = int(p[:, 0].max() + pad), int(p[:, 1].max() + pad)
+    cv2.rectangle(out, (x0, y0), (x1, y1), (0, 0, 0), max(4, int(4 * s)), cv2.LINE_AA)       # dark outline = readable on white
+    cv2.rectangle(out, (x0, y0), (x1, y1), color, max(2, int(2 * s)), cv2.LINE_AA)
+    if label:
+        f, fs, t = cv2.FONT_HERSHEY_SIMPLEX, 0.5 * s, max(1, int(1.3 * s))
+        (tw, th_), _ = cv2.getTextSize(label, f, fs, t)
+        ty = y0 - 6 if y0 - th_ - 10 > 0 else y1 + th_ + 8
+        tx = min(max(0, x0), W - tw - 8)
+        cv2.rectangle(out, (tx, ty - th_ - 5), (tx + tw + 8, ty + 5), color, -1)
+        cv2.putText(out, label, (tx + 4, ty), f, fs, (0, 0, 0), t, cv2.LINE_AA)
     return out
 
 
@@ -854,7 +907,18 @@ def annotation_zip(th, R, ann):
     return buf.getvalue()
 
 
-def simulate(bank, scene, seed, plan, gain):
+def fault_outline(field):
+    """Outer boundary of the area a fault heats or cools, in canonical module px (largest blobs)."""
+    a = np.abs(field)
+    if a.max() <= 0:
+        return []
+    m = (a > 0.25 * a.max()).astype(np.uint8)
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cs = [cv2.approxPolyDP(c, 1.0, True).reshape(-1, 2) for c in cs if cv2.contourArea(c) >= 4]
+    return [c.astype(np.float32) for c in cs if len(c) >= 3]
+
+
+def simulate(bank, scene, seed, plan, gain, out_w=2400):
     """plan: list of (module index, fault class, severity). Returns frame + one info dict per fault."""
     rng = np.random.default_rng(seed)
     rgb = scene["rgb"].astype(np.float32).copy()
@@ -876,9 +940,9 @@ def simulate(bank, scene, seed, plan, gain):
         if fcol is not None:
             warp_into(rgb, fcol, scene["mods"][target], falpha)
         infos.append(dict(target=target, cls=cls, severity=severity, amp=amp, src=src, rgb=fcol is not None,
-                          cells=cells_of(field)))
+                          cells=cells_of(field), outline=fault_outline(field)))
     scene = dict(scene, rgb_f=np.clip(rgb, 0, 255).astype(np.uint8))
-    return render_scene(scene, np.random.default_rng(seed * 7 + 1), bank, faults, gain, seed), infos
+    return render_scene(scene, np.random.default_rng(seed * 7 + 1), bank, faults, gain, seed, out_w), infos
 
 
 def random_plan(rng, selectable, n, types, sev_mode):
@@ -934,6 +998,257 @@ def ground_truth(scene, A, infos, gain, img_shape, meta):
             "n_faults": len(items), "faults": items}
 
 
+# ---------------------------------------------------------------- screen, AprilTag, physical scale
+# AprilTag 36h11, ID 0: the team's marker (10 x 10 cells = 8 x 8 black square + 1-cell white ring), 1 = white.
+# Verified with OpenCV's DICT_APRILTAG_36h11 detector -> id 0.
+TAG36H11_ID0 = np.array([
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    [1, 0, 1, 1, 0, 1, 0, 1, 0, 1],
+    [1, 0, 0, 1, 1, 1, 0, 1, 0, 1],
+    [1, 0, 0, 1, 1, 0, 0, 0, 0, 1],
+    [1, 0, 1, 0, 1, 0, 0, 0, 0, 1],
+    [1, 0, 0, 1, 0, 1, 1, 0, 0, 1],
+    [1, 0, 0, 0, 0, 1, 0, 0, 0, 1],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]], np.uint8)
+TAG_QUIET = 1                     # extra white cells around the tag's own white ring (detectors need a light margin)
+
+SCREENS = {  # name: (width m, height m, px x, px y)
+    "Campus LED wall": (14.3, 4.3, 5376, 1728),
+    "Monitor 24\" FHD": (0.531, 0.299, 1920, 1080),
+    "Monitor 27\" QHD": (0.597, 0.336, 2560, 1440),
+    "Laptop 15.6\" FHD": (0.344, 0.194, 1920, 1080),
+    "Custom": None}
+TAG_DEFAULT_CM = {"Campus LED wall": 40.0, "Monitor 24\" FHD": 5.0, "Monitor 27\" QHD": 5.0,
+                  "Laptop 15.6\" FHD": 3.5, "Custom": 5.0}
+
+
+def compose_screen(th, pv, disp, tag_cm, tag_on=True):
+    """The exact frame the screen shows: thermal farm + AprilTag, at the screen's native resolution.
+    Screen pixels need not be square (campus wall: 2.66 x 2.49 mm), so x and y are scaled separately
+    to keep the farm's physical proportions on the wall. The tag goes left of the farm's top-left panel,
+    top edge level with the first row: it never covers a panel. Returns (frame, geometry)."""
+    wm, hm, RX, RY = disp
+    pxw, pxh = wm / RX, hm / RY                               # metres per screen pixel
+    Ht, Wt = th.shape[:2]
+    ys, xs = np.nonzero(pv)
+    bx0, by0 = (int(xs.min()), int(ys.min())) if len(xs) else (0, 0)
+    edge = tag_cm / 100.0                                      # black square edge (the size detectors use)
+    full = edge * (10 + 2 * TAG_QUIET) / 8.0                  # incl. white ring and quiet zone
+    gap = 0.25 * edge if tag_on else 0.0
+    tw = full / pxw if tag_on else 0.0
+    # scale (screen px per thermal px, horizontally); vertical keeps the same metres per thermal px
+    r = pxw / pxh
+    sx = min(RX / Wt, RY / (Ht * r))
+    if tag_on and Wt - bx0 > 0:
+        sx = min(sx, (RX - tw - gap / pxw) / (Wt - bx0))
+    sy = sx * r
+    need = max(0.0, tw + gap / pxw - bx0 * sx)                 # room to the left of the image for the tag
+    blockw = need + Wt * sx
+    ox = (RX - blockw) / 2 + need
+    oy = (RY - Ht * sy) / 2
+    frame = np.zeros((RY, RX, 3), np.uint8)
+    iw, ih = int(round(Wt * sx)), int(round(Ht * sy))
+    img = cv2.resize(th, (iw, ih), interpolation=cv2.INTER_AREA if sx < 1 else cv2.INTER_LINEAR)
+    X0, Y0 = int(round(ox)), int(round(oy))
+    xa, ya = max(0, X0), max(0, Y0)
+    xb, yb = min(RX, X0 + iw), min(RY, Y0 + ih)
+    frame[ya:yb, xa:xb] = img[ya - Y0:yb - Y0, xa - X0:xb - X0]
+    geo = dict(sx=sx, sy=sy, ox=X0, oy=Y0, px_m=[pxw, pxh], res=[RX, RY], size_m=[wm, hm])
+    if tag_on:
+        bits = np.pad(TAG36H11_ID0, TAG_QUIET, constant_values=1) * 255
+        n = bits.shape[0]
+        tx1 = X0 + bx0 * sx - gap / pxw                          # right edge of the white margin
+        ty0 = Y0 + by0 * sy                                     # top level with the first panel row
+        tx0 = tx1 - full / pxw
+        tyb = ty0 + full / pxh
+        if tyb > RY:                                            # farm's top row very low: keep tag on screen
+            ty0, tyb = RY - full / pxh, RY
+        X_, Y_ = int(round(tx0)), int(round(ty0))
+        w_, h_ = int(round(tx1)) - X_, int(round(tyb)) - Y_
+        t_img = cv2.resize(bits.astype(np.uint8), (w_, h_), interpolation=cv2.INTER_NEAREST)
+        xa, ya = max(0, X_), max(0, Y_)
+        xb, yb = min(RX, X_ + w_), min(RY, Y_ + h_)
+        frame[ya:yb, xa:xb] = t_img[ya - Y_:yb - Y_, xa - X_:xb - X_, None]
+        cell_x, cell_y = w_ / n, h_ / n
+        k0 = 1 + TAG_QUIET                                      # black square starts after ring + quiet cells
+        bl = [X_ + k0 * cell_x, Y_ + k0 * cell_y, X_ + (n - k0) * cell_x, Y_ + (n - k0) * cell_y]
+        corners = [[bl[0], bl[1]], [bl[2], bl[1]], [bl[2], bl[3]], [bl[0], bl[3]]]
+        geo["tag"] = dict(family="tag36h11", id=0, edge_m=round(edge, 4), black_square_px=corners,
+                          center_px=[(bl[0] + bl[2]) / 2, (bl[1] + bl[3]) / 2],
+                          outer_with_white_px=[X_, Y_, X_ + w_, Y_ + h_], cells=n)
+    return frame, geo
+
+
+def th_to_screen(geo, pts):
+    p = np.asarray(pts, np.float64).reshape(-1, 2)
+    return np.stack([geo["ox"] + p[:, 0] * geo["sx"], geo["oy"] + p[:, 1] * geo["sy"]], 1)
+
+
+def screen_to_wall_m(geo, p):
+    """Screen px -> metres on the wall, origin at the screen's top-left, x right, y down."""
+    p = np.asarray(p, np.float64).reshape(-1, 2)
+    return p * np.array(geo["px_m"])
+
+
+def tag_frame_m(geo, p):
+    """Screen px -> metres in the AprilTag frame: origin at the tag centre, x right, y down (on the wall)."""
+    w = screen_to_wall_m(geo, p)
+    if "tag" not in geo:
+        return w
+    return w - screen_to_wall_m(geo, geo["tag"]["center_px"])
+
+
+def physical_scale(geo, gsd, inv):
+    """Real farm size vs. size on the wall. display_m_per_real_m < 1 means the farm is shown shrunk."""
+    disp_m_per_th_px = geo["sx"] * geo["px_m"][0]            # = sy * px_h
+    k = disp_m_per_th_px / gsd                                 # wall metres per real metre
+    mod = inv["module_size_m"]
+    out = dict(screen_size_m=geo["size_m"], screen_res_px=geo["res"],
+               screen_pixel_mm=[round(geo["px_m"][0] * 1000, 3), round(geo["px_m"][1] * 1000, 3)],
+               display_m_per_real_m=round(k, 5), scale_ratio=f"1:{1 / k:.1f}" if k > 0 else "-",
+               thermal_px_to_screen_px=[round(geo["sx"], 4), round(geo["sy"], 4)],
+               farm_image_on_screen_px=[geo["ox"], geo["oy"]],
+               site_real_m=inv["site_size_m"], site_on_screen_m=[round(v * k, 3) for v in inv["site_size_m"]],
+               module_real_m=mod, module_on_screen_m=[round(v * k, 4) for v in mod],
+               cell_real_m=round(CELL_M, 4), cell_on_screen_m=round(CELL_M * k, 4),
+               cell_on_screen_px=[round(CELL_M * k / geo["px_m"][0], 2), round(CELL_M * k / geo["px_m"][1], 2)])
+    if "tag" in geo:
+        e = geo["tag"]["edge_m"]
+        out.update(tag_on_screen_m=e, tag_real_equiv_m=round(e / k, 3) if k > 0 else None,
+                   tag_on_screen_px=[round(e / geo["px_m"][0], 1), round(e / geo["px_m"][1], 1)])
+    return out
+
+
+def _r(a, n=2):
+    return [[round(float(x), n), round(float(y), n)] for x, y in np.asarray(a).reshape(-1, 2)]
+
+
+def full_ground_truth(scene, A, gsd, infos, th_shape, meta, geo, gain=1.0):
+    """Everything an experiment needs to score mapping, navigation and detection afterwards.
+    Never given to the detector. Coordinates: thermal = pixels of the thermal image; screen = pixels of the
+    full-screen frame; wall_m = metres on the wall from its top-left; tag_m = metres from the AprilTag centre."""
+    ann = annotations(scene, A, gsd, infos, th_shape, meta)
+    inv = ann["inventory"]
+    phys = physical_scale(geo, gsd, inv)
+    k = phys["display_m_per_real_m"]
+
+    def views(pts_th):
+        sp = th_to_screen(geo, pts_th)
+        return {"thermal_px": _r(pts_th, 1), "screen_px": _r(sp, 1), "wall_m": _r(screen_to_wall_m(geo, sp), 4),
+                "tag_m": _r(tag_frame_m(geo, sp), 4), "real_m_from_tag": _r(tag_frame_m(geo, sp) / max(k, 1e-9), 3)}
+
+    pa = inv["per_array"]
+    faulty = {}
+    for f in ann["faults"]:
+        faulty.setdefault(f["module_id"], []).append(f["fault_no"])
+    modules = []
+    for i, m in enumerate(scene["mods"]):
+        a = m.get("array", "A")
+        modules.append({"index": i, "module_id": m["id"], "array_id": a, "farm_row": pa.get(a, {}).get("farm_row"),
+                        "array_in_row": pa.get(a, {}).get("array_in_row"), "module_row": m.get("row"),
+                        "module_col": m.get("col"), "partial_edge": bool(m.get("partial")),
+                        "faulty": m["id"] in faulty, "fault_nos": faulty.get(m["id"], []),
+                        "corners": views(to_out(A, m["quad"]))})
+    for f, src in zip(ann["faults"], infos):
+        m = scene["mods"][src["target"]]
+        x0, y0, x1, y1 = f["fault_bbox_px"]
+        f["bbox"] = views([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+        f["boundary"] = [views(to_out(A, cv2.perspectiveTransform(o.reshape(-1, 1, 2), m["Hm"]).reshape(-1, 2)))
+                         for o in src.get("outline", [])]
+        f["affected_cells"] = [{"row": c["row"], "col": c["col"], "corners": views(q)}
+                               for c, q in zip(f["cells"], f.pop("cell_quads_px"))]
+        f.pop("cells")
+    ann.update(
+        farm={"rows": inv["farm_rows"], "arrays": inv["arrays"], "modules": inv["modules"],
+              "modules_partial_edge": inv["modules_partial_edge"], "array_layouts": inv["array_layouts"],
+              "site_real_m": inv["site_size_m"], "layout": scene.get("layout")},
+        panel={"cell_grid": f"{CW}x{CH}", "cells_per_module": CW * CH, "cell_size_m": CELL_M,
+               "module_size_m": inv["module_size_m"],
+               "cell_numbering": "row 1..%d along the module's long side, col 1..%d across" % (CH, CW)},
+        apriltag=(dict(geo["tag"], **{"black_square_wall_m": _r(screen_to_wall_m(geo, geo["tag"]["black_square_px"]), 4),
+                                      "center_wall_m": _r(screen_to_wall_m(geo, geo["tag"]["center_px"]), 4)[0],
+                                      "placement": "left of the farm's top-left panel, top edge level with the first row"})
+                  if "tag" in geo else None),
+        display=phys, modules=modules,
+        coordinates={"thermal_px": "pixels of thermal.png", "screen_px": "pixels of screen.png (exactly what full screen shows)",
+                     "wall_m": "metres on the screen surface, origin top-left of the screen, x right, y down",
+                     "tag_m": "metres on the screen surface, origin = AprilTag centre, x right, y down",
+                     "real_m_from_tag": "tag_m converted to real-farm metres (divide by display_m_per_real_m)"})
+    return ann
+
+
+def yolo_lines(boxes, W, H):
+    out = []
+    for cid, (x0, y0, x1, y1) in boxes:
+        x0, x1 = np.clip([x0, x1], 0, W)
+        y0, y1 = np.clip([y0, y1], 0, H)
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            continue
+        out.append(f"{cid} {(x0 + x1) / 2 / W:.6f} {(y0 + y1) / 2 / H:.6f} {(x1 - x0) / W:.6f} {(y1 - y0) / H:.6f}")
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def enc_img(im, ext=".png", q=93):
+    params = [cv2.IMWRITE_PNG_COMPRESSION, 1] if ext == ".png" else [cv2.IMWRITE_JPEG_QUALITY, q]
+    return cv2.imencode(ext, cv2.cvtColor(im, cv2.COLOR_RGB2BGR), params)[1].tobytes()
+
+
+def export_zip(th, R, screen, ann, scenario):
+    import io, zipfile, csv
+    W, H = ann["image_size_px"]
+    SW, SH = ann["display"]["screen_res_px"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("thermal.png", enc_img(th))
+        z.writestr("screen.png", enc_img(screen))
+        z.writestr("rgb.jpg", enc_img(R, ".jpg", 92))
+        z.writestr("annotations.json", json.dumps(ann, indent=1))
+        z.writestr("scenario.json", json.dumps(scenario, indent=1))
+        z.writestr("thermal.txt", yolo_lines([(f["class_id"], f["fault_bbox_px"]) for f in ann["faults"]], W, H))
+        sb = []
+        for f in ann["faults"]:
+            p = np.array(f["bbox"]["screen_px"])
+            sb.append((f["class_id"], [p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]))
+        z.writestr("screen.txt", yolo_lines(sb, SW, SH))
+        z.writestr("classes.txt", "\n".join(CLASSES) + "\n")
+        s = io.StringIO()
+        w = csv.writer(s)
+        w.writerow(["fault_no", "fault", "severity", "excess_temp_K", "farm_row", "array_in_row", "array_id", "module_id",
+                    "module_row", "module_col", "cells(row-col)", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1"])
+        for f in ann["faults"]:
+            w.writerow([f["fault_no"], f["fault"], f["severity"], f["excess_temp_K"], f["farm_row"], f["array_in_row"],
+                        f["array_id"], f["module_id"], f["module_row"], f["module_col"],
+                        " ".join(f"{c['row']}-{c['col']}" for c in f["affected_cells"]), *f["fault_bbox_px"]])
+        z.writestr("faults.csv", s.getvalue())
+        s = io.StringIO()
+        w = csv.writer(s)
+        w.writerow(["module_id", "array_id", "farm_row", "array_in_row", "faulty", "partial_edge",
+                    "tl_x_tag_m", "tl_y_tag_m", "br_x_tag_m", "br_y_tag_m"])
+        for m in ann["modules"]:
+            c = np.array(m["corners"]["tag_m"])
+            w.writerow([m["module_id"], m["array_id"], m["farm_row"], m["array_in_row"], int(m["faulty"]),
+                        int(m["partial_edge"]), c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max()])
+        z.writestr("modules.csv", s.getvalue())
+    return buf.getvalue()
+
+
+def plan_to_json(plan, mods):
+    return [{"module_index": int(t), "module_id": mods[t]["id"], "fault": c, "severity": sv} for t, c, sv in plan]
+
+
+def plan_from_json(items, mods):
+    out = []
+    for it in items:
+        i = int(it["module_index"])
+        if i >= len(mods) or mods[i]["id"] != it["module_id"]:           # fall back to the id
+            i = next((j for j, m in enumerate(mods) if m["id"] == it["module_id"]), None)
+        if i is not None and it["fault"] in CLASSES:
+            out.append((i, it["fault"], it["severity"]))
+    return out
+
+
 # ---------------------------------------------------------------- UI
 OLIVE = dict(bg="#22261f", panel="#2b3029", line="#4b5243", ink="#e7dcc0", mute="#9a9480", acc="#e8661c")
 
@@ -981,87 +1296,35 @@ import base64
 import streamlit.components.v1 as components
 
 
-def fullscreen_button(th, rgb, faults):
-    """Full-screen viewer (like F11) with thermal/RGB switch and previous/next fault.
-    Keys in full screen: T = thermal/RGB, Right/N/Space = next fault, Left/P = previous, H = hide marker, Esc = exit."""
-    def enc(im):
-        ok_, buf = cv2.imencode(".jpg", cv2.cvtColor(im, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
-        return base64.b64encode(buf.tobytes()).decode()
-    H, W = th.shape[:2]
-    fl = [{"label": f"F{f['fault_no']} · {NICE[f['fault']].split(' (')[0].split(' /')[0]} · {f['module_id']}",
-           "q": [[x / W, y / H] for x, y in f["module_quad_px"]]} for f in faults]
+def fullscreen_button(frame):
+    """Full screen (like F11): ONLY the screen frame (thermal farm + AprilTag) at the screen's native resolution.
+    No markers, labels, controls, legends or cursor. Esc leaves full screen."""
+    params = [cv2.IMWRITE_JPEG_QUALITY, 95]
+    if hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR"):
+        params += [cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]   # crisp tag edges
+    b64 = base64.b64encode(cv2.imencode(".jpg", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), params)[1].tobytes()).decode()
+    H, W = frame.shape[:2]
     components.html(f"""
 <style>
  html,body{{margin:0;background:transparent;font-family:'IBM Plex Mono',monospace;color:#e7dcc0;}}
- .bar{{display:flex;gap:6px;align-items:stretch;}}
- .bar button{{all:unset;cursor:pointer;box-sizing:border-box;text-align:center;padding:9px 12px;border:2px solid #4b5243;
-   color:#e7dcc0;letter-spacing:.12em;font-size:12px;text-transform:uppercase;white-space:nowrap;background:#2b3029;}}
- .bar button:hover{{border-color:#e8661c;}}
- .bar button.on{{background:#e8661c;border-color:#e8661c;color:#14140f;}}
- .bar #fs{{flex:1;border-color:#e8661c;color:#e8661c;}}
- .bar #fs:hover{{background:#e8661c;color:#14140f;}}
- .bar .st{{padding:9px 10px;font-size:12px;color:#9a9480;letter-spacing:.08em;white-space:nowrap;min-width:150px;}}
+ #fs{{all:unset;cursor:pointer;box-sizing:border-box;display:block;width:100%;text-align:center;padding:9px 12px;
+   border:2px solid #e8661c;color:#e8661c;letter-spacing:.12em;font-size:12px;text-transform:uppercase;background:#2b3029;}}
+ #fs:hover{{background:#e8661c;color:#14140f;}}
  #stage{{display:none;}}
- body.fs{{background:#000;}}
- body.fs #top{{display:none;}}
+ body.fs{{background:#000;}} body.fs #fs{{display:none;}}
  body.fs #stage{{display:block;position:fixed;inset:0;background:#000;cursor:none;}}
- body.fs.mv #stage{{cursor:default;}}
- #img{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;}}
- #ov{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;}}
- #hud{{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);opacity:0;transition:opacity .25s;background:rgba(20,20,15,.85);padding:8px;border:1px solid #4b5243;}}
- body.fs.mv #hud{{opacity:1;}}
+ #img{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;image-rendering:auto;}}
 </style>
-<div id=top class=bar>
- <button id=fs>⛶ Full screen</button>
- <button id=bt class=on>Thermal</button><button id=br>RGB</button>
- <button id=bp>◀ Prev</button><button id=bn>Next fault ▶</button>
- <span class=st id=s1></span>
-</div>
-<div id=stage>
- <img id=img><svg id=ov></svg>
- <div id=hud class=bar>
-  <button id=ht class=on>Thermal</button><button id=hr>RGB</button>
-  <button id=hp>◀ Prev</button><button id=hn>Next ▶</button><span class=st id=s2></span>
- </div>
-</div>
+<button id=fs>⛶ Full screen · thermal + AprilTag only · {W}×{H}</button>
+<div id=stage><img id=img></div>
 <script>
- const IM={{thermal:"data:image/jpeg;base64,{enc(th)}", rgb:"data:image/jpeg;base64,{enc(rgb)}"}};
- const F={json.dumps(fl)}, NW={W}, NH={H};
  const fr=window.frameElement, doc=fr?fr.ownerDocument:document, $=id=>document.getElementById(id);
- let view='thermal', k=-1, showMark=true, hideT=null;
- function status(){{ const t=(document.body.classList.contains('fs')?'':'Full screen shows: ')+(view==='thermal'?'THERMAL':'RGB')+' · '+(k<0?'no fault marked':F[k].label)+(F.length?'  ('+(k+1)+'/'+F.length+')':'  (no faults)');
-   $('s1').textContent=t; $('s2').textContent=t;
-   for (const [a,b] of [['bt','ht'],['br','hr']]) {{ const on=(a==='bt')===(view==='thermal'); $(a).classList.toggle('on',on); $(b).classList.toggle('on',on); }} }}
- function draw(){{
-   $('img').src=IM[view];
-   const sv=$('ov'); sv.innerHTML='';
-   if(k<0||!showMark) {{ status(); return; }}
-   const w=sv.clientWidth, h=sv.clientHeight, s=Math.min(w/NW,h/NH), ox=(w-NW*s)/2, oy=(h-NH*s)/2;
-   const P=F[k].q.map(([x,y])=>[ox+x*NW*s, oy+y*NH*s]);
-   const xs=P.map(p=>p[0]), ys=P.map(p=>p[1]), pad=Math.max(5,Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys))*0.08);
-   const x0=Math.min(...xs)-pad, y0=Math.min(...ys)-pad, x1=Math.max(...xs)+pad, y1=Math.max(...ys)+pad;
-   sv.innerHTML=`<rect x="${{x0}}" y="${{y0}}" width="${{x1-x0}}" height="${{y1-y0}}" fill="none" stroke="#00ff88" stroke-width="3"/>`
-    +`<text x="${{x0}}" y="${{y0-8}}" fill="#00ff88" font-size="18" font-family="IBM Plex Mono,monospace" font-weight="600">${{F[k].label}}</text>`;
-   status();
- }}
- function setView(v){{ view=v; draw(); }}
- function step(d){{ if(!F.length) return; k=k+d; if(k>=F.length) k=-1; if(k<-1) k=F.length-1; showMark=true; draw(); }}
- for (const [id,fn] of [['bt',()=>setView('thermal')],['ht',()=>setView('thermal')],['br',()=>setView('rgb')],['hr',()=>setView('rgb')],
-                         ['bp',()=>step(-1)],['hp',()=>step(-1)],['bn',()=>step(1)],['hn',()=>step(1)]]) $(id).onclick=fn;
- $('fs').onclick=async()=>{{ document.body.classList.add('fs'); draw();
+ $('img').src="data:image/jpeg;base64,{b64}";
+ $('fs').onclick=async()=>{{ document.body.classList.add('fs');
    try{{ await (fr?fr.requestFullscreen():document.documentElement.requestFullscreen()); }}
    catch(e){{ document.body.classList.remove('fs'); alert('Full screen blocked by the browser: '+e); }} }};
- doc.addEventListener('fullscreenchange',()=>{{ if(!doc.fullscreenElement) document.body.classList.remove('fs'); else setTimeout(draw,60); }});
- window.addEventListener('resize',()=>{{ if(document.body.classList.contains('fs')) draw(); }});
- document.addEventListener('mousemove',()=>{{ if(!document.body.classList.contains('fs')) return;
-   document.body.classList.add('mv'); clearTimeout(hideT); hideT=setTimeout(()=>document.body.classList.remove('mv'),2000); }});
- document.addEventListener('keydown',e=>{{ if(!document.body.classList.contains('fs')) return; const c=e.key.toLowerCase();
-   if(c==='t') setView(view==='thermal'?'rgb':'thermal');
-   else if(c==='arrowright'||c==='n'||c===' ') {{ e.preventDefault(); step(1); }}
-   else if(c==='arrowleft'||c==='p') step(-1);
-   else if(c==='h') {{ showMark=!showMark; draw(); }} }});
- status(); $('img').src=IM.thermal;
-</script>""", height=46)
+ doc.addEventListener('fullscreenchange',()=>{{ if(!doc.fullscreenElement) document.body.classList.remove('fs'); }});
+</script>""", height=42)
 
 
 st.set_page_config(page_title="PV Fault Lab", layout="wide", initial_sidebar_state="collapsed")
@@ -1120,20 +1383,61 @@ if missing:
 
 bank = load_bank(os.path.getmtime(BANK))
 available = list(CLASSES)
-for k_, v_ in (("seed", 7), ("lseed", 3)):
-    st.session_state.setdefault(k_, v_)
+ss = st.session_state
+for k_, v_ in (("seed", 7), ("lseed", 3), ("mode", "Real farm"), ("loc", list(LOCATIONS)[0]), ("rows", 3), ("apr", 3),
+               ("style", LAYOUT_STYLES[0]), ("mrows", 2), ("mcols", 2), ("irregular", True), ("grid", list(GRIDS)[0]),
+               ("cellsz", list(CELL_SIZES)[0]), ("scen", "One"), ("palette", "Ironbow"), ("span", "Inspection"),
+               ("box", True), ("screen", "Campus LED wall"), ("tag_on", True), ("tag_cm", TAG_DEFAULT_CM["Campus LED wall"]),
+               ("scr_w", 14.3), ("scr_h", 4.3), ("scr_rx", 5376), ("scr_ry", 1728), ("fixed_plan", None), ("fixed_name", "")):
+    ss.setdefault(k_, v_)
+UI_KEYS = ["mode", "pid", "loc", "rows", "apr", "style", "mrows", "mcols", "irregular", "grid", "cellsz", "scen",
+           "palette", "span", "screen", "scr_w", "scr_h", "scr_rx", "scr_ry", "tag_on", "tag_cm"]
 
 
 def new_seed():
-    st.session_state.seed = int(np.random.randint(0, 1_000_000))
+    ss.seed = int(np.random.randint(0, 1_000_000))
+    ss.fixed_plan = None
 
 
 def new_layout():
-    st.session_state.lseed = int(np.random.randint(0, 1_000_000))
+    ss.lseed = int(np.random.randint(0, 1_000_000))
+    ss.fixed_plan = None
+
+
+def on_screen():
+    p = SCREENS.get(ss.screen)
+    if p:
+        ss.scr_w, ss.scr_h, ss.scr_rx, ss.scr_ry = p
+    ss.tag_cm = TAG_DEFAULT_CM.get(ss.screen, 5.0)
+
+
+def load_scenario():
+    up = ss.get("scn_file")
+    if up is None:
+        return
+    try:
+        d = json.loads(up.getvalue().decode("utf-8"))
+        d = d.get("scenario", d)
+        for k in UI_KEYS:
+            if k in d.get("ui", {}):
+                ss[k] = d["ui"][k]
+        ss.seed, ss.lseed = int(d["seed"]), int(d["layout_seed"])
+        ss.fixed_plan, ss.fixed_name = d["plan"], up.name
+    except Exception as e:                                           # wrong file: say so, change nothing else
+        ss.fixed_name = f"ERROR: {e}"
+        ss.fixed_plan = None
+
+
+def clear_loaded():
+    ss.fixed_plan, ss.fixed_name = None, ""
 
 
 def sec(t):
     st.markdown(f"<div class='sec'>{t}</div>", unsafe_allow_html=True)
+
+
+def short(c):
+    return NICE[c].split(" (")[0].split(" /")[0]
 
 
 top = st.empty()
@@ -1142,26 +1446,38 @@ left, mid, right = st.columns([1.05, 3.4, 1.25], gap="medium")
 with left:
     with st.container(border=True):
         sec("01 · SCENE")
-        mode = st.segmented_control("Source", ["Real farm", "Generative"], default="Real farm") or "Real farm"
+        mode = st.segmented_control("Source", ["Real farm", "Generative"], key="mode") or "Real farm"
         if mode == "Real farm":
             cat = photo_catalog()
-            pid = st.selectbox("Photo", [c_["id"] for c_ in cat],
+            if ss.get("pid") not in [c_["id"] for c_ in cat]:
+                ss.pid = cat[0]["id"]
+            pid = st.selectbox("Photo", [c_["id"] for c_ in cat], key="pid",
                                format_func=lambda i: next(c_["name"] for c_ in cat if c_["id"] == i))
             scene = load_real_scene(pid)
+            st.caption("Real photos keep their own layout and 72-cell modules (6×12, 166 mm cells).")
         else:
             pid = "generative"
-            loc = st.selectbox("Site", list(LOCATIONS), format_func=lambda k: LOCATIONS[k][0])
+            loc = st.selectbox("Site", list(LOCATIONS), key="loc", format_func=lambda k: LOCATIONS[k][0])
             g1, g2 = st.columns(2)
-            rows = g1.selectbox("Rows", [1, 2, 3, 4, 5, 6], index=2)
-            apr = g2.selectbox("Arrays / row", [1, 2, 3, 4, 5, 6], index=2)
-            irregular = st.toggle("Irregular placement", value=True)
+            rows = g1.selectbox("Rows", [1, 2, 3, 4, 5, 6], key="rows")
+            apr = g2.selectbox("Arrays / row", [1, 2, 3, 4, 5, 6], key="apr")
+            style = st.selectbox("Layout", LAYOUT_STYLES, key="style")
+            g1, g2 = st.columns(2)
+            mrows = g1.selectbox("Table rows", [1, 2], key="mrows", format_func=lambda v: "single" if v == 1 else "double")
+            mcols = g2.selectbox("Modules / table", [1, 2, 3, 4, 6, 8], key="mcols")
+            g1, g2 = st.columns(2)
+            g1.selectbox("Cell grid", list(GRIDS), key="grid")
+            g2.selectbox("Cell size", list(CELL_SIZES), key="cellsz")
+            irregular = st.toggle("Irregular placement", key="irregular")
             st.button("⟳ New layout", on_click=new_layout, width="stretch")
-            scene = gen_scene(loc, int(rows), int(apr), int(st.session_state.lseed), irregular, SCENE_VER)
+            scene = gen_scene(loc, int(rows), int(apr), int(ss.lseed), irregular, style, int(mrows), int(mcols),
+                              (CW, CH), CELL_M, SCENE_VER)
         mods = scene["mods"]
         selectable = [i for i, m_ in enumerate(mods) if not m_.get("partial")]
 
         sec("02 · FAULT")
-        scen = st.segmented_control("Scenario", ["One", "Random set", "RNG"], default="One") or "One"
+        scen = st.segmented_control("Scenario", ["One", "Random set", "RNG", "Healthy"], key="scen") or "One"
+        target, fault, severity = selectable[0], "None", "High"
         if scen == "One":
             fault = st.selectbox("Root cause", ["None"] + available, index=1,
                                  format_func=lambda k: "— healthy array —" if k == "None" else NICE[k])
@@ -1170,14 +1486,12 @@ with left:
             severity = st.segmented_control("Severity", ["Low", "Medium", "High"], default="High") or "High"
             plan = [(target, fault, severity)] if fault in CLASSES else []
         elif scen == "RNG":
-            short = {c_: NICE[c_].split(" (")[0].split(" /")[0] for c_ in available}
             picked = st.pills("Faults to scatter", available, selection_mode="multi",
-                              default=["Shadowing", "Debris", "Soiling", "Cracking"], format_func=lambda k: short[k])
+                              default=["Shadowing", "Debris", "Soiling", "Cracking"], format_func=short)
             picked = list(picked or [])
             n_tot = st.slider("Number of faults", 1, 30, max(6, len(picked)))
             n_pan = st.slider("Spread over panels", 1, n_tot, max(1, (n_tot + 1) // 2))
-            # RNG split of the total over the picked types: each picked type at least once, the rest at random
-            r_ = np.random.default_rng(int(st.session_state.seed) + 41)
+            r_ = np.random.default_rng(int(ss.seed) + 41)
             counts = {c_: 0 for c_ in picked}
             for k_, c_ in enumerate(picked[:n_tot]):
                 counts[c_] += 1
@@ -1185,69 +1499,203 @@ with left:
                 if picked:
                     counts[picked[int(r_.integers(len(picked)))]] += 1
             severity = st.segmented_control("Severity", ["Low", "Medium", "High", "Mixed"], default="High") or "High"
-            plan = rng_plan(np.random.default_rng(int(st.session_state.seed) + 29), selectable, int(n_pan), counts, severity)
-            fault = plan[0][1] if plan else "None"
-            target = plan[0][0] if plan else selectable[0]
-        else:
+            plan = rng_plan(np.random.default_rng(int(ss.seed) + 29), selectable, int(n_pan), counts, severity)
+        elif scen == "Random set":
             types = st.multiselect("Fault types", available, default=available, format_func=lambda k: NICE[k])
             n_f = st.number_input("Number of faults", 1, 30, 6)
             severity = st.segmented_control("Severity", ["Low", "Medium", "High", "Mixed"], default="High") or "High"
-            plan = random_plan(np.random.default_rng(int(st.session_state.seed) + 17), selectable, int(n_f),
+            plan = random_plan(np.random.default_rng(int(ss.seed) + 17), selectable, int(n_f),
                                types or available, severity)
-            fault = plan[0][1] if plan else "None"
-            target = plan[0][0] if plan else selectable[0]
+        else:
+            plan = []
+            st.caption("No faults anywhere: for counting false positives.")
+        if ss.fixed_plan is not None:                                  # a loaded scenario wins over the controls
+            plan = plan_from_json(ss.fixed_plan, mods)
+            st.markdown(f"<div class='cnt'>LOADED · {ss.fixed_name} · {len(plan)} fault(s), exact seed</div>",
+                        unsafe_allow_html=True)
+            st.button("✕ Use the controls again", on_click=clear_loaded, width="stretch")
+        elif ss.fixed_name.startswith("ERROR"):
+            st.error(ss.fixed_name)
+        if plan:
+            fault, target = plan[0][1], plan[0][0]
         st.button("⟳ New sample", on_click=new_seed, width="stretch")
 
         sec("03 · DISPLAY")
-        palette = st.segmented_control("Palette", ["Ironbow", "White-hot"], default="Ironbow") or "Ironbow"
-        span_mode = st.segmented_control("Span", ["Inspection", "Auto"], default="Inspection") or "Inspection"
-        box = st.toggle("Mark faulty modules", value=False)
+        palette = st.segmented_control("Palette", ["Ironbow", "White-hot"], key="palette") or "Ironbow"
+        span_mode = st.segmented_control("Span", ["Inspection", "Auto"], key="span") or "Inspection"
+        box = st.toggle("Mark faults in the preview", key="box")
+
+        sec("04 · SCREEN & APRILTAG")
+        st.selectbox("Screen", list(SCREENS), key="screen", on_change=on_screen)
+        custom = ss.screen == "Custom"
+        g1, g2 = st.columns(2)
+        g1.number_input("Width (m)", 0.05, 50.0, key="scr_w", step=0.01, format="%.3f", disabled=not custom)
+        g2.number_input("Height (m)", 0.05, 20.0, key="scr_h", step=0.01, format="%.3f", disabled=not custom)
+        g1.number_input("Pixels X", 320, 16384, key="scr_rx", step=1, disabled=not custom)
+        g2.number_input("Pixels Y", 200, 16384, key="scr_ry", step=1, disabled=not custom)
+        disp = (float(ss.scr_w), float(ss.scr_h), int(ss.scr_rx), int(ss.scr_ry))
+        tag_on = st.toggle("AprilTag 36h11 · ID 0", key="tag_on")
+        tag_max = round(100 * disp[1] * 0.8 * 8 / 12, 1)
+        if ss.tag_cm > tag_max:
+            ss.tag_cm = tag_max
+        st.number_input("Tag size (cm, black square edge)", 0.5, float(tag_max), key="tag_cm", step=0.5,
+                        disabled=not tag_on)
+
+        sec("05 · SCENARIO FILE")
+        st.file_uploader("Load scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
 
 gain = 1.0
 lut = IRONBOW if palette == "Ironbow" else GREY
-(Tc, R, gsd, A, pv), infos = simulate(bank, scene, int(st.session_state.seed), plan, gain)
+(Tc, R, gsd, A, pv), infos = simulate(bank, scene, int(ss.seed), plan, gain)
 lo, hi = agc(Tc, pv, span_mode)
 th = colorize(Tc, lo, hi, lut)
 m = mods[target]
 info = infos[0] if infos else {}
+screen, geo = compose_screen(th, pv, disp, float(ss.tag_cm), tag_on)
 
 
 def marks_only(img):
     out = img
-    for f_ in infos:
-        out = mark(out, A, mods[f_["target"]], (232, 102, 28))
+    for n_, f_ in enumerate(infos):
+        out = mark(out, A, mods[f_["target"]],
+                   label=f"F{n_ + 1} {short(f_['cls'])} | {mods[f_['target']]['id']} | {f_['severity']}")
     return out
 
 
 th_show = marks_only(th) if box else th
 scene_name = (next(c_["name"] for c_ in photo_catalog() if c_["id"] == pid) if mode == "Real farm"
-              else f"{LOCATIONS[loc][0]} · {rows}×{apr} arrays")
+              else f"{LOCATIONS[loc][0]} · {rows}×{apr} arrays · {style}")
+scenario = {"tool": "PV Fault Lab", "version": 2, "scene": scene_name, "seed": int(ss.seed), "layout_seed": int(ss.lseed),
+            "plan": plan_to_json(plan, mods), "ui": {k: (ss[k] if not isinstance(ss.get(k), np.generic) else ss[k].item())
+                                                    for k in UI_KEYS if k in ss}}
+scenario["ui"]["mode"] = mode
+if mode == "Real farm":
+    scenario["ui"]["pid"] = pid
 
 top.markdown(
     "<div class='topbar'><div class='brand'>PV·FAULT·LAB</div>"
-    f"<div class='sheet'>SHEET 01 · PHYSICS SIM · {scene_name.upper()} · SEED {st.session_state.seed}</div>"
+    f"<div class='sheet'>SHEET 01 · PHYSICS SIM · {scene_name.upper()} · SEED {ss.seed}</div>"
     "<div class='lamps'><span><span class='lamp g'></span>RENDER OK</span>"
     f"<span><span class='lamp {'o' if infos else 'off'}'></span>{len(infos)} FAULT{'S' if len(infos) != 1 else ''} ACTIVE</span>"
+    f"<span><span class='lamp {'g' if tag_on else 'off'}'></span>TAG {'ON' if tag_on else 'OFF'}</span>"
     f"<span><span class='lamp {'g' if gsd <= 0.03 else 'o'}'></span>{gsd * 100:.1f} CM/PX {'· IEC OK' if gsd <= 0.03 else '· > IEC 3 CM'}</span></div></div>",
     unsafe_allow_html=True)
 
 with mid:
-    st.markdown(f"<div class='mh'><span>A · THERMAL — SCREEN OUTPUT</span><span>{th.shape[1]}×{th.shape[0]} PX · "
+    st.markdown(f"<div class='mh'><span>A · THERMAL — PREVIEW{' (MARKS NOT ON SCREEN)' if box else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
                 f"SPAN {lo:.1f}–{hi:.1f} °C · {palette.upper()}</span></div>", unsafe_allow_html=True)
     st.image(th_show, width="stretch")
-    ann = annotations(scene, A, gsd, infos, th.shape,
-                      {"scene": scene_name, "mode": mode, "seed": int(st.session_state.seed), "scenario": scen,
-                       "palette": palette, "span_C": [round(lo, 2), round(hi, 2)]})
-    fullscreen_button(th, R, ann["faults"])
-    st.download_button("⬇ Download annotations (ground truth)", data=annotation_zip(th, R, ann),
-                       file_name=f"pvlab_{pid}_seed{st.session_state.seed}.zip", mime="application/zip",
-                       width="stretch")
-    with st.expander("B · RGB — same scene"):
+    meta = {"scene": scene_name, "mode": mode, "seed": int(ss.seed), "layout_seed": int(ss.lseed), "scenario": scen,
+            "healthy": len(infos) == 0, "palette": palette, "span_C": [round(lo, 2), round(hi, 2)]}
+    ann = full_ground_truth(scene, A, gsd, infos, th.shape, meta, geo, gain)
+    st.markdown(f"<div class='mh'><span>B · SCREEN OUTPUT — EXACTLY WHAT FULL SCREEN SHOWS</span><span>{disp[2]}×{disp[3]} PX · "
+                f"{disp[0]:g} × {disp[1]:g} M</span></div>", unsafe_allow_html=True)
+    prev = screen if screen.shape[1] <= 2400 else cv2.resize(screen, (2400, int(2400 * screen.shape[0] / screen.shape[1])),
+                                                              interpolation=cv2.INTER_AREA)
+    st.image(prev, width="stretch")
+    fullscreen_button(screen)
+    d1, d2 = st.columns(2)
+    d1.download_button("⬇ Ground truth + images (.zip)", data=export_zip(th, R, screen, ann, scenario),
+                       file_name=f"pvlab_{pid}_seed{ss.seed}.zip", mime="application/zip", width="stretch")
+    d2.download_button("⬇ Save scenario (.json)", data=json.dumps(scenario, indent=1),
+                       file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch")
+    with st.expander("C · RGB — same scene"):
         st.image(marks_only(R) if box else R, width="stretch")
-    if scen == "One" and st.toggle("Compare all 10 causes on this module", value=False):
+    with st.expander("D · BATCH EXPORT — many images + annotations"):
+        b1, b2, b3 = st.columns(3)
+        n_b = b1.number_input("Images", 1, 200, 20)
+        src_b = b2.selectbox("Scenes", ["Current scene", "All real farms", "Generative (random layouts)", "Mixed"])
+        w_b = b3.selectbox("Image width (px)", [1280, 1600, 2400], index=0)
+        b1, b2, b3 = st.columns(3)
+        fmin, fmax = b1.slider("Faults per image", 0, 30, (1, 8))
+        hfrac = b2.slider("Healthy images (%)", 0, 100, 10)
+        sev_b = b3.selectbox("Severity", ["Mixed", "Low", "Medium", "High"])
+        types_b = st.multiselect("Fault types", available, default=available, format_func=short, key="types_b")
+        b1, b2, b3 = st.columns(3)
+        seed_b = b1.number_input("Batch seed", 0, 10_000_000, 1000)
+        scr_b = b2.toggle("Also screen frames (+ tag)", value=False)
+        fmt_b = b3.selectbox("Format", ["jpg", "png"])
+        if st.button("▶ Generate batch", width="stretch"):
+            import io, zipfile, csv, time
+            t0 = time.time()
+            bar = st.progress(0.0, text="rendering…")
+            buf = io.BytesIO()
+            man = io.StringIO()
+            mw_ = csv.writer(man)
+            mw_.writerow(["file", "scene", "seed", "layout_seed", "n_faults", "healthy", "classes"])
+            reals = [c_["id"] for c_ in photo_catalog()]
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for i in range(int(n_b)):
+                    rb = np.random.default_rng(int(seed_b) * 1000 + i)
+                    kind = {"Current scene": "cur", "All real farms": "real", "Generative (random layouts)": "gen"}.get(
+                        src_b, "real" if rb.random() < 0.5 else "gen")
+                    if kind == "real" and (CW, CH) != (6, 12):
+                        kind = "gen"                                # real photos are 72-cell only
+                    ui_ = {}
+                    lseed_i = int(ss.lseed)
+                    if kind == "cur":
+                        sc, sname = scene, scene_name
+                        ui_ = dict(scenario["ui"])
+                    elif kind == "real":
+                        p_ = reals[i % len(reals)]
+                        sc, sname = load_real_scene(p_), p_
+                        ui_ = {"mode": "Real farm", "pid": p_}
+                    elif kind == "gen":
+                        lseed_i = int(rb.integers(1_000_000))
+                        g_ = dict(loc=list(LOCATIONS)[int(rb.integers(len(LOCATIONS)))], rows=int(rb.integers(1, 7)),
+                                  apr=int(rb.integers(1, 7)), style=LAYOUT_STYLES[int(rb.integers(len(LAYOUT_STYLES)))],
+                                  mrows=int(rb.integers(1, 3)), mcols=int(rb.choice([2, 3, 4])), irregular=bool(rb.random() < 0.5))
+                        sc = gen_scene(g_["loc"], g_["rows"], g_["apr"], lseed_i, g_["irregular"], g_["style"],
+                                       g_["mrows"], g_["mcols"], (CW, CH), CELL_M, SCENE_VER)
+                        sname = f"gen_{g_['loc']}_{g_['rows']}x{g_['apr']}"
+                        ui_ = dict(mode="Generative", grid=ss.grid, cellsz=ss.cellsz, **g_)
+                    sel = [j for j, m_ in enumerate(sc["mods"]) if not m_.get("partial")]
+                    seed_i = int(rb.integers(1_000_000))
+                    healthy_i = rb.random() < hfrac / 100 or fmax == 0
+                    nf = 0 if healthy_i else int(rb.integers(max(1, fmin), max(1, fmax) + 1))
+                    plan_i = [] if nf == 0 else random_plan(np.random.default_rng(seed_i + 17), sel, nf,
+                                                            types_b or available, sev_b)
+                    (Tb, Rb, gb, Ab, pvb), inf_b = simulate(bank, sc, seed_i, plan_i, gain, out_w=int(w_b))
+                    l_, h_ = agc(Tb, pvb, span_mode)
+                    thb = colorize(Tb, l_, h_, lut)
+                    scb, geob = compose_screen(thb, pvb, disp, float(ss.tag_cm), tag_on)
+                    meta_b = {"scene": sname, "mode": ui_.get("mode"), "seed": seed_i, "layout_seed": lseed_i,
+                              "scenario": "batch", "healthy": nf == 0, "palette": palette, "span_C": [round(l_, 2), round(h_, 2)]}
+                    an = full_ground_truth(sc, Ab, gb, inf_b, thb.shape, meta_b, geob, gain)
+                    name = f"{i:04d}_{sname}_s{seed_i}"
+                    ext = "." + fmt_b
+                    z.writestr(f"images/{name}{ext}", enc_img(thb, ext, 95))
+                    z.writestr(f"labels/{name}.txt", yolo_lines([(f["class_id"], f["fault_bbox_px"]) for f in an["faults"]],
+                                                                thb.shape[1], thb.shape[0]))
+                    z.writestr(f"annotations/{name}.json", json.dumps(an))
+                    z.writestr(f"scenarios/{name}.json", json.dumps(
+                        {"tool": "PV Fault Lab", "version": 2, "scene": sname, "seed": seed_i, "layout_seed": lseed_i,
+                         "plan": plan_to_json(plan_i, sc["mods"]), "ui": {**{k: scenario["ui"][k] for k in
+                         ("palette", "span", "screen", "scr_w", "scr_h", "scr_rx", "scr_ry", "tag_on", "tag_cm") if k in scenario["ui"]},
+                         **ui_, "scen": "Random set" if nf else "Healthy"}}, indent=1))
+                    if scr_b:
+                        sbx = []
+                        for f in an["faults"]:
+                            p = np.array(f["bbox"]["screen_px"])
+                            sbx.append((f["class_id"], [p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]))
+                        z.writestr(f"screen/images/{name}{ext}", enc_img(scb, ext, 95))
+                        z.writestr(f"screen/labels/{name}.txt", yolo_lines(sbx, scb.shape[1], scb.shape[0]))
+                    mw_.writerow([name + ext, sname, seed_i, lseed_i, nf, int(nf == 0),
+                                  " ".join(sorted({c for _, c, _ in plan_i}))])
+                    bar.progress((i + 1) / int(n_b), text=f"{i + 1}/{int(n_b)} · {time.time() - t0:.0f} s")
+                z.writestr("classes.txt", "\n".join(CLASSES) + "\n")
+                z.writestr("data.yaml", "path: .\ntrain: images\nval: images\nnames:\n" +
+                           "".join(f"  {k}: {c}\n" for k, c in enumerate(CLASSES)))
+                z.writestr("manifest.csv", man.getvalue())
+            ss.batch_zip = buf.getvalue()
+            ss.batch_name = f"pvlab_batch_{int(seed_b)}_{int(n_b)}.zip"
+        if ss.get("batch_zip"):
+            st.download_button(f"⬇ {ss.batch_name} ({len(ss.batch_zip) / 1e6:.1f} MB)", data=ss.batch_zip,
+                               file_name=ss.batch_name, mime="application/zip", width="stretch")
+    if scen == "One" and plan and st.toggle("Compare all causes on this module", value=False):
         cols = st.columns(5)
         for j, cl in enumerate(available):
-            (Tg, _, _, Ag, pvg), _ = simulate(bank, scene, int(st.session_state.seed), [(target, cl, severity)], gain)
+            (Tg, _, _, Ag, pvg), _ = simulate(bank, scene, int(ss.seed), [(target, cl, severity)], gain)
             l2, h2 = agc(Tg, pvg, span_mode)
             cols[j % 5].image(zoom(colorize(Tg, l2, h2, lut), Ag, m, out_h=300), caption=NICE[cl], width="stretch")
 
@@ -1265,12 +1713,12 @@ with right:
                 by.setdefault(f_["target"], []).append(f_)
             rows_ = "".join(
                 f"<tr><td>{mods[t_]['id']}<br><span style='color:var(--acc)'>{len(fs_)} fault{'s' if len(fs_) > 1 else ''}</span></td><td>"
-                + "<br>".join(f"{NICE[f_['cls']].split(' (')[0]} · <span style='color:var(--acc)'>{f_['severity'][0]} +{f_['amp']:.1f} K</span>"
+                + "<br>".join(f"{short(f_['cls'])} · <span style='color:var(--acc)'>{f_['severity'][0]} +{f_['amp']:.1f} K</span>"
                               for f_ in fs_) + "</td></tr>" for t_, fs_ in by.items())
             st.markdown(f"<div class='ll' style='margin-bottom:6px'><span>{len(infos)} faults on {len(by)} panels</span></div>"
                         f"<table class='rec'>{rows_}</table>", unsafe_allow_html=True)
-        elif fault in CLASSES and info.get("amp"):
-            sev_ = info["severity"]
+        elif infos:
+            fault, sev_ = info["cls"], info["severity"]
             note = SEVERITY_NOTE.get(fault, {}).get(sev_)
             vis = "<span class='tag on'>VISIBLE IN RGB</span>" if info.get("rgb") else "<span class='tag'>THERMAL ONLY</span>"
             st.markdown(
@@ -1283,7 +1731,7 @@ with right:
                 f"<tr><td>REF</td><td>{SOURCE[fault]}</td></tr>"
                 f"<tr><td>PHOTO</td><td>{vis}</td></tr></table>", unsafe_allow_html=True)
         else:
-            st.markdown("<table class='rec'><tr><td>ARRAY</td><td>healthy</td></tr></table>", unsafe_allow_html=True)
+            st.markdown("<table class='rec'><tr><td>FARM</td><td>healthy · no faults</td></tr></table>", unsafe_allow_html=True)
         sec("FARM INVENTORY")
         inv_ = ann["inventory"]
         lay_ = ", ".join(f"{n_}× {l_}" for l_, n_ in sorted(inv_["array_layouts"].items(), key=lambda t: -t[1]))
@@ -1292,10 +1740,24 @@ with right:
             f"<tr><td>FARM ROWS</td><td>{inv_['farm_rows']}</td></tr>"
             f"<tr><td>ARRAYS</td><td>{inv_['arrays']}<br><span style='color:var(--mute)'>{lay_} modules</span></td></tr>"
             f"<tr><td>MODULES</td><td>{inv_['modules']}" + (f"<br><span style='color:var(--mute)'>+{inv_['modules_partial_edge']} cut by edge</span>" if inv_['modules_partial_edge'] else "") + "</td></tr>"
-            f"<tr><td>CELLS</td><td>{inv_['cells']:,}<br><span style='color:var(--mute)'>{inv_['cells_per_module']} / module ({inv_['cell_grid']})</span></td></tr>"
+            f"<tr><td>CELLS</td><td>{inv_['cells']:,}<br><span style='color:var(--mute)'>{inv_['cells_per_module']} / module ({inv_['cell_grid']}, {CELL_M * 1000:.0f} mm)</span></td></tr>"
             f"<tr><td>SITE</td><td>{inv_['site_size_m'][0]:.0f} × {inv_['site_size_m'][1]:.0f} m · {gsd * 100:.1f} cm/px</td></tr>"
             f"<tr><td>FAULTY</td><td class='a'>{ann['n_faulty_modules']} modules · {ann['n_faults']} faults</td></tr></table>",
             unsafe_allow_html=True)
+        sec("ON THE SCREEN · PHYSICAL SIZE")
+        ph = ann["display"]
+        cm = lambda v: f"{v * 100:.1f} cm" if v < 1 else f"{v:.2f} m"
+        st.markdown(
+            "<table class='rec'>"
+            f"<tr><td>SCALE</td><td class='a'>{ph['scale_ratio']}</td></tr>"
+            f"<tr><td>PIXEL</td><td>{ph['screen_pixel_mm'][0]:.2f} × {ph['screen_pixel_mm'][1]:.2f} mm</td></tr>"
+            f"<tr><td>FARM</td><td>{cm(ph['site_on_screen_m'][0])} × {cm(ph['site_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['site_real_m'][0]:.0f} × {ph['site_real_m'][1]:.0f} m</span></td></tr>"
+            f"<tr><td>MODULE</td><td>{cm(ph['module_on_screen_m'][0])} × {cm(ph['module_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['module_real_m'][0]:.2f} × {ph['module_real_m'][1]:.2f} m</span></td></tr>"
+            f"<tr><td>CELL</td><td>{ph['cell_on_screen_m'] * 1000:.1f} mm · {ph['cell_on_screen_px'][0]:.1f} px</td></tr>"
+            + (f"<tr><td>APRILTAG</td><td>{cm(ph['tag_on_screen_m'])} · {ph['tag_on_screen_px'][0]:.0f} px<br><span style='color:var(--mute)'>= {ph['tag_real_equiv_m']:.2f} m in the real farm</span></td></tr>" if tag_on else "")
+            + "</table>", unsafe_allow_html=True)
+        if ph["cell_on_screen_px"][0] < 3:
+            st.caption("⚠ under 3 screen px per cell: cell-level faults will not be resolvable on this screen.")
         sec(f"ZOOM · {m['id']}")
         st.image(zoom(th, A, m, out_h=320), width="stretch")
         st.image(zoom(R, A, m, out_h=320), width="stretch")
