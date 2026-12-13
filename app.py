@@ -895,10 +895,10 @@ def annotation_zip(th, R, ann):
         s = io.StringIO()
         w = csv.writer(s)
         w.writerow(["fault_no", "fault", "severity", "excess_temp_K", "farm_row", "array_in_row", "array_id", "module_id",
-                    "module_row", "module_col", "cells(row-col)", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1"])
+                    "row_in_array", "col_in_array", "module_line", "cells(row-col)", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1"])
         for f in ann["faults"]:
             w.writerow([f["fault_no"], f["fault"], f["severity"], f["excess_temp_K"], f["farm_row"], f["array_in_row"],
-                        f["array_id"], f["module_id"], f["module_row"], f["module_col"],
+                        f["array_id"], f["module_id"], f["row_in_array"], f["col_in_array"], f["module_line"],
                         " ".join(f"{c['row']}-{c['col']}" for c in f["cells"]), *f["fault_bbox_px"]])
         z.writestr("faults.csv", s.getvalue())
         inv = ann["inventory"]
@@ -1024,6 +1024,14 @@ TAG_DEFAULT_CM = {"Campus LED wall": 40.0, "Monitor 24\" FHD": 5.0, "Monitor 27\
                   "Laptop 15.6\" FHD": 3.5, "Custom": 5.0}
 
 
+def tag_bounds(n, edge_m, px_m, k0):
+    """Cell edges in whole screen pixels along one axis. Cells are 1 px apart at most, but the black square
+    (cells k0..n-k0) is as close as a pixel allows to edge_m, so the tag is physically square on screens
+    whose pixels are not (campus wall: 2.660 x 2.488 mm)."""
+    c = edge_m / 8.0 / px_m
+    return np.round(np.arange(n + 1) * c).astype(int)
+
+
 def compose_screen(th, pv, disp, tag_cm, tag_on=True):
     """The exact frame the screen shows: thermal farm + AprilTag, at the screen's native resolution.
     Screen pixels need not be square (campus wall: 2.66 x 2.49 mm), so x and y are scaled separately
@@ -1034,10 +1042,14 @@ def compose_screen(th, pv, disp, tag_cm, tag_on=True):
     Ht, Wt = th.shape[:2]
     ys, xs = np.nonzero(pv)
     bx0, by0 = (int(xs.min()), int(ys.min())) if len(xs) else (0, 0)
-    edge = tag_cm / 100.0                                      # black square edge (the size detectors use)
-    full = edge * (10 + 2 * TAG_QUIET) / 8.0                  # incl. white ring and quiet zone
+    n_cells = 10 + 2 * TAG_QUIET                               # tag incl. white ring and quiet zone
+    k0 = 1 + TAG_QUIET                                         # black square starts after ring + quiet cells
+    bx_ = tag_bounds(n_cells, tag_cm / 100.0, pxw, k0)
+    by_ = tag_bounds(n_cells, tag_cm / 100.0, pxh, k0)
+    ex, ey = (bx_[n_cells - k0] - bx_[k0]) * pxw, (by_[n_cells - k0] - by_[k0]) * pxh
+    edge = (ex + ey) / 2                                       # black square edge actually shown
     gap = 0.25 * edge if tag_on else 0.0
-    tw = full / pxw if tag_on else 0.0
+    tw = int(bx_[-1]) if tag_on else 0.0                       # tag width in screen px
     # scale (screen px per thermal px, horizontally); vertical keeps the same metres per thermal px
     r = pxw / pxh
     sx = min(RX / Wt, RY / (Ht * r))
@@ -1057,25 +1069,23 @@ def compose_screen(th, pv, disp, tag_cm, tag_on=True):
     frame[ya:yb, xa:xb] = img[ya - Y0:yb - Y0, xa - X0:xb - X0]
     geo = dict(sx=sx, sy=sy, ox=X0, oy=Y0, px_m=[pxw, pxh], res=[RX, RY], size_m=[wm, hm])
     if tag_on:
-        bits = np.pad(TAG36H11_ID0, TAG_QUIET, constant_values=1) * 255
+        bits = (np.pad(TAG36H11_ID0, TAG_QUIET, constant_values=1) * 255).astype(np.uint8)
         n = bits.shape[0]
-        tx1 = X0 + bx0 * sx - gap / pxw                          # right edge of the white margin
-        ty0 = Y0 + by0 * sy                                     # top level with the first panel row
-        tx0 = tx1 - full / pxw
-        tyb = ty0 + full / pxh
-        if tyb > RY:                                            # farm's top row very low: keep tag on screen
-            ty0, tyb = RY - full / pxh, RY
-        X_, Y_ = int(round(tx0)), int(round(ty0))
-        w_, h_ = int(round(tx1)) - X_, int(round(tyb)) - Y_
-        t_img = cv2.resize(bits.astype(np.uint8), (w_, h_), interpolation=cv2.INTER_NEAREST)
+        w_, h_ = int(bx_[-1]), int(by_[-1])
+        X_ = int(np.floor(X0 + bx0 * sx - gap / pxw)) - w_      # right edge just left of the farm
+        Y_ = int(round(Y0 + by0 * sy))                          # top level with the first panel row
+        Y_ = min(Y_, RY - h_)                                   # farm's top row very low: keep tag on screen
+        t_img = np.repeat(np.repeat(bits, np.diff(by_), 0), np.diff(bx_), 1)
         xa, ya = max(0, X_), max(0, Y_)
         xb, yb = min(RX, X_ + w_), min(RY, Y_ + h_)
         frame[ya:yb, xa:xb] = t_img[ya - Y_:yb - Y_, xa - X_:xb - X_, None]
-        cell_x, cell_y = w_ / n, h_ / n
-        k0 = 1 + TAG_QUIET                                      # black square starts after ring + quiet cells
-        bl = [X_ + k0 * cell_x, Y_ + k0 * cell_y, X_ + (n - k0) * cell_x, Y_ + (n - k0) * cell_y]
+        bl = [X_ + bx_[k0], Y_ + by_[k0], X_ + bx_[n - k0], Y_ + by_[n - k0]]
         corners = [[bl[0], bl[1]], [bl[2], bl[1]], [bl[2], bl[3]], [bl[0], bl[3]]]
-        geo["tag"] = dict(family="tag36h11", id=0, edge_m=round(edge, 4), black_square_px=corners,
+        geo["tag"] = dict(family="tag36h11", id=0, edge_m=round(edge, 5), requested_edge_m=round(tag_cm / 100.0, 4),
+                          edge_x_m=round(ex, 5), edge_y_m=round(ey, 5),
+                          squareness_error_mm=round(abs(ex - ey) * 1000, 2),
+                          black_square_px_size=[int(bx_[n - k0] - bx_[k0]), int(by_[n - k0] - by_[k0])],
+                          black_square_px=[[float(x), float(y)] for x, y in corners],
                           center_px=[(bl[0] + bl[2]) / 2, (bl[1] + bl[3]) / 2],
                           outer_with_white_px=[X_, Y_, X_ + w_, Y_ + h_], cells=n)
     return frame, geo
@@ -1116,13 +1126,68 @@ def physical_scale(geo, gsd, inv):
                cell_on_screen_px=[round(CELL_M * k / geo["px_m"][0], 2), round(CELL_M * k / geo["px_m"][1], 2)])
     if "tag" in geo:
         e = geo["tag"]["edge_m"]
-        out.update(tag_on_screen_m=e, tag_real_equiv_m=round(e / k, 3) if k > 0 else None,
+        out.update(tag_on_screen_m=e, tag_edge_xy_m=[geo["tag"]["edge_x_m"], geo["tag"]["edge_y_m"]],
+                   tag_squareness_error_mm=geo["tag"]["squareness_error_mm"], tag_black_px=geo["tag"]["black_square_px_size"],
+                   tag_real_equiv_m=round(e / k, 3) if k > 0 else None,
                    tag_on_screen_px=[round(e / geo["px_m"][0], 1), round(e / geo["px_m"][1], 1)])
     return out
 
 
 def _r(a, n=2):
     return [[round(float(x), n), round(float(y), n)] for x, y in np.asarray(a).reshape(-1, 2)]
+
+
+def module_structure(scene, img_wh=None, A=None):
+    """Farm hierarchy, measured from geometry so real photos and generated layouts read the same way:
+       farm row  -> a row of ARRAYS (tables) across the farm, top to bottom
+       array     -> one table; inside it modules sit in module rows x module cols (top-left = 1,1)
+       module line -> one physical line of modules across the farm (a double-row table gives two lines)
+    Partial modules (cut by the image edge) are kept and flagged, with how much of them is visible."""
+    mods = scene["mods"]
+    inv = farm_inventory(scene)
+    pa = inv["per_array"]
+    full = [i for i, m in enumerate(mods) if not m.get("partial")]
+    side = float(np.median([min(np.linalg.norm(np.subtract(mods[i]["quad"][1], mods[i]["quad"][0])),
+                                np.linalg.norm(np.subtract(mods[i]["quad"][3], mods[i]["quad"][0]))) for i in full]))
+    by_arr = {}
+    for i, m in enumerate(mods):
+        by_arr.setdefault(m.get("array", "A"), []).append(i)
+    info = {}
+    for a, idx in by_arr.items():
+        c = np.array([mods[i]["c"] for i in idx])
+        rl, cl = _clusters(c[:, 1], 0.5 * side), _clusters(c[:, 0], 0.5 * side)
+        for i, r, cc in zip(idx, rl, cl):
+            info[i] = {"array_id": a, "row_in_array": int(r) + 1, "col_in_array": int(cc) + 1,
+                       "farm_row": pa.get(a, {}).get("farm_row"), "array_in_row": pa.get(a, {}).get("array_in_row")}
+    # module lines: inside each farm row, cluster module centres vertically; number them farm-wide
+    line_no, lines = 0, []
+    for fr in sorted({v["farm_row"] for v in info.values() if v["farm_row"] is not None}):
+        idx = [i for i in info if info[i]["farm_row"] == fr]
+        cy = np.array([mods[i]["c"][1] for i in idx])
+        lab = _clusters(cy, 0.5 * side)
+        for k in range(int(lab.max()) + 1):
+            line_no += 1
+            members = sorted([i for i, l_ in zip(idx, lab) if l_ == k], key=lambda i: mods[i]["c"][0])
+            for i in members:
+                info[i]["module_line"] = line_no
+                info[i]["line_in_farm_row"] = k + 1
+            lines.append({"module_line": line_no, "farm_row": fr, "line_in_farm_row": k + 1, "modules": members})
+    # partial panels: share of the module's outline inside the rendered image
+    for i, m in enumerate(mods):
+        vis = 1.0
+        if img_wh is not None and A is not None:
+            q = to_out(A, m["quad"]).astype(np.float32)
+            W_, H_ = img_wh
+            rect = np.float32([[0, 0], [W_, 0], [W_, H_], [0, H_]])
+            a_q = abs(cv2.contourArea(q))
+            inter, _ = cv2.intersectConvexConvex(q, rect)
+            vis = float(inter / a_q) if a_q > 0 else 0.0
+        partial = bool(m.get("partial")) or vis < 0.98
+        info.setdefault(i, {"array_id": m.get("array"), "farm_row": None, "array_in_row": None,
+                            "row_in_array": None, "col_in_array": None})
+        info[i].update(partial=partial, visible_fraction=round(min(vis, 1.0), 3),
+                       visibility="full" if not partial else "partial")
+    return info, lines
 
 
 def full_ground_truth(scene, A, gsd, infos, th_shape, meta, geo, gain=1.0):
@@ -1140,19 +1205,51 @@ def full_ground_truth(scene, A, gsd, infos, th_shape, meta, geo, gain=1.0):
                 "tag_m": _r(tag_frame_m(geo, sp), 4), "real_m_from_tag": _r(tag_frame_m(geo, sp) / max(k, 1e-9), 3)}
 
     pa = inv["per_array"]
+    st_, lines_ = module_structure(scene, (th_shape[1], th_shape[0]), A)
     faulty = {}
     for f in ann["faults"]:
         faulty.setdefault(f["module_id"], []).append(f["fault_no"])
     modules = []
     for i, m in enumerate(scene["mods"]):
-        a = m.get("array", "A")
-        modules.append({"index": i, "module_id": m["id"], "array_id": a, "farm_row": pa.get(a, {}).get("farm_row"),
-                        "array_in_row": pa.get(a, {}).get("array_in_row"), "module_row": m.get("row"),
-                        "module_col": m.get("col"), "partial_edge": bool(m.get("partial")),
+        s_ = st_[i]
+        modules.append({"index": i, "module_id": m["id"], "array_id": s_["array_id"], "farm_row": s_["farm_row"],
+                        "array_in_row": s_["array_in_row"], "row_in_array": s_["row_in_array"],
+                        "col_in_array": s_["col_in_array"], "module_line": s_.get("module_line"),
+                        "line_in_farm_row": s_.get("line_in_farm_row"), "visibility": s_["visibility"],
+                        "visible_fraction": s_["visible_fraction"], "faultable": not bool(m.get("partial")),
                         "faulty": m["id"] in faulty, "fault_nos": faulty.get(m["id"], []),
                         "corners": views(to_out(A, m["quad"]))})
+
+    def bbox_views(idx):
+        p = np.vstack([to_out(A, scene["mods"][i]["quad"]) for i in idx])
+        x0, y0, x1, y1 = p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()
+        return views([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+    arrays = []
+    for a in sorted({s_["array_id"] for s_ in st_.values()}, key=lambda a: (pa.get(a, {}).get("farm_row") or 99,
+                                                                          pa.get(a, {}).get("array_in_row") or 99)):
+        idx = [i for i in st_ if st_[i]["array_id"] == a]
+        full_ = [i for i in idx if st_[i]["visibility"] == "full"]
+        arrays.append({"array_id": a, "farm_row": pa.get(a, {}).get("farm_row"),
+                       "array_in_row": pa.get(a, {}).get("array_in_row"),
+                       "module_rows": max(st_[i]["row_in_array"] or 0 for i in idx),
+                       "module_cols": max(st_[i]["col_in_array"] or 0 for i in idx),
+                       "modules_full": len(full_), "modules_partial": len(idx) - len(full_),
+                       "module_lines": sorted({st_[i].get("module_line") for i in idx if st_[i].get("module_line")}),
+                       "faulty_modules": sorted({scene["mods"][i]["id"] for i in idx if scene["mods"][i]["id"] in faulty}),
+                       "bbox": bbox_views(idx)})
+    module_lines = [{"module_line": L_["module_line"], "farm_row": L_["farm_row"], "line_in_farm_row": L_["line_in_farm_row"],
+                     "arrays": sorted({st_[i]["array_id"] for i in L_["modules"]}),
+                     "modules": [scene["mods"][i]["id"] for i in L_["modules"]],
+                     "modules_partial": sum(st_[i]["visibility"] == "partial" for i in L_["modules"]),
+                     "bbox": bbox_views(L_["modules"])} for L_ in lines_]
     for f, src in zip(ann["faults"], infos):
         m = scene["mods"][src["target"]]
+        s_ = st_[src["target"]]
+        f.update(row_in_array=s_["row_in_array"], col_in_array=s_["col_in_array"], module_line=s_.get("module_line"),
+                 visibility=s_["visibility"])
+        f.pop("module_row", None)
+        f.pop("module_col", None)
         x0, y0, x1, y1 = f["fault_bbox_px"]
         f["bbox"] = views([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
         f["boundary"] = [views(to_out(A, cv2.perspectiveTransform(o.reshape(-1, 1, 2), m["Hm"]).reshape(-1, 2)))
@@ -1161,9 +1258,16 @@ def full_ground_truth(scene, A, gsd, infos, th_shape, meta, geo, gain=1.0):
                                for c, q in zip(f["cells"], f.pop("cell_quads_px"))]
         f.pop("cells")
     ann.update(
-        farm={"rows": inv["farm_rows"], "arrays": inv["arrays"], "modules": inv["modules"],
-              "modules_partial_edge": inv["modules_partial_edge"], "array_layouts": inv["array_layouts"],
-              "site_real_m": inv["site_size_m"], "layout": scene.get("layout")},
+        farm={"farm_rows": inv["farm_rows"], "arrays": len(arrays), "module_lines": len(module_lines),
+              "modules_full": sum(m_["visibility"] == "full" for m_ in modules),
+              "modules_partial": sum(m_["visibility"] == "partial" for m_ in modules),
+              "array_layouts": inv["array_layouts"], "site_real_m": inv["site_size_m"], "layout": scene.get("layout"),
+              "terms": {"farm_row": "a row of arrays (tables) across the farm, numbered top to bottom",
+                        "array": "one table of modules; its modules sit in row_in_array x col_in_array (1,1 = top-left)",
+                        "module_line": "one physical line of modules across the farm; a double-row table spans two lines",
+                        "visibility": "full = whole module inside the image; partial = cut by the image edge "
+                                      "(visible_fraction says how much shows); partial modules never carry faults"}},
+        arrays=arrays, module_lines=module_lines,
         panel={"cell_grid": f"{CW}x{CH}", "cells_per_module": CW * CH, "cell_size_m": CELL_M,
                "module_size_m": inv["module_size_m"],
                "cell_numbering": "row 1..%d along the module's long side, col 1..%d across" % (CH, CW)},
@@ -1216,21 +1320,38 @@ def export_zip(th, R, screen, ann, scenario):
         s = io.StringIO()
         w = csv.writer(s)
         w.writerow(["fault_no", "fault", "severity", "excess_temp_K", "farm_row", "array_in_row", "array_id", "module_id",
-                    "module_row", "module_col", "cells(row-col)", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1"])
+                    "row_in_array", "col_in_array", "module_line", "cells(row-col)", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1"])
         for f in ann["faults"]:
             w.writerow([f["fault_no"], f["fault"], f["severity"], f["excess_temp_K"], f["farm_row"], f["array_in_row"],
-                        f["array_id"], f["module_id"], f["module_row"], f["module_col"],
+                        f["array_id"], f["module_id"], f["row_in_array"], f["col_in_array"], f["module_line"],
                         " ".join(f"{c['row']}-{c['col']}" for c in f["affected_cells"]), *f["fault_bbox_px"]])
         z.writestr("faults.csv", s.getvalue())
         s = io.StringIO()
         w = csv.writer(s)
-        w.writerow(["module_id", "array_id", "farm_row", "array_in_row", "faulty", "partial_edge",
-                    "tl_x_tag_m", "tl_y_tag_m", "br_x_tag_m", "br_y_tag_m"])
+        w.writerow(["module_id", "farm_row", "array_id", "array_in_row", "row_in_array", "col_in_array", "module_line",
+                    "visibility", "visible_fraction", "faulty", "tl_x_tag_m", "tl_y_tag_m", "br_x_tag_m", "br_y_tag_m"])
         for m in ann["modules"]:
             c = np.array(m["corners"]["tag_m"])
-            w.writerow([m["module_id"], m["array_id"], m["farm_row"], m["array_in_row"], int(m["faulty"]),
-                        int(m["partial_edge"]), c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max()])
+            w.writerow([m["module_id"], m["farm_row"], m["array_id"], m["array_in_row"], m["row_in_array"],
+                        m["col_in_array"], m["module_line"], m["visibility"], m["visible_fraction"], int(m["faulty"]),
+                        c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max()])
         z.writestr("modules.csv", s.getvalue())
+        s = io.StringIO()
+        w = csv.writer(s)
+        w.writerow(["array_id", "farm_row", "array_in_row", "module_rows", "module_cols", "modules_full",
+                    "modules_partial", "module_lines", "faulty_modules"])
+        for a in ann["arrays"]:
+            w.writerow([a["array_id"], a["farm_row"], a["array_in_row"], a["module_rows"], a["module_cols"],
+                        a["modules_full"], a["modules_partial"], " ".join(map(str, a["module_lines"])),
+                        " ".join(a["faulty_modules"])])
+        z.writestr("arrays.csv", s.getvalue())
+        s = io.StringIO()
+        w = csv.writer(s)
+        w.writerow(["module_line", "farm_row", "line_in_farm_row", "arrays", "n_modules", "modules_partial"])
+        for L_ in ann["module_lines"]:
+            w.writerow([L_["module_line"], L_["farm_row"], L_["line_in_farm_row"], " ".join(L_["arrays"]),
+                        len(L_["modules"]), L_["modules_partial"]])
+        z.writestr("module_lines.csv", s.getvalue())
     return buf.getvalue()
 
 
@@ -1763,7 +1884,7 @@ with right:
                 f"<tr><td>FARM</td><td>{cm(ph['site_on_screen_m'][0])} × {cm(ph['site_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['site_real_m'][0]:.0f} × {ph['site_real_m'][1]:.0f} m</span></td></tr>"
                 f"<tr><td>MODULE</td><td>{cm(ph['module_on_screen_m'][0])} × {cm(ph['module_on_screen_m'][1])}<br><span style='color:var(--mute)'>real {ph['module_real_m'][0]:.2f} × {ph['module_real_m'][1]:.2f} m</span></td></tr>"
                 f"<tr><td>CELL</td><td>{ph['cell_on_screen_m'] * 1000:.1f} mm · {ph['cell_on_screen_px'][0]:.1f} px</td></tr>"
-                + (f"<tr><td>APRILTAG</td><td>{cm(ph['tag_on_screen_m'])} · {ph['tag_on_screen_px'][0]:.0f} px<br><span style='color:var(--mute)'>= {ph['tag_real_equiv_m']:.2f} m in the real farm</span></td></tr>" if tag_on else "")
+                + (f"<tr><td>APRILTAG</td><td>{cm(ph['tag_on_screen_m'])} · {ph['tag_on_screen_px'][0]:.0f} px<br><span style='color:var(--mute)'>{ph['tag_edge_xy_m'][0] * 100:.2f} × {ph['tag_edge_xy_m'][1] * 100:.2f} cm (Δ {ph['tag_squareness_error_mm']:.1f} mm) · {ph['tag_black_px'][0]}×{ph['tag_black_px'][1]} px<br>= {ph['tag_real_equiv_m']:.2f} m in the real farm</span></td></tr>" if tag_on else "")
                 + "</table>", unsafe_allow_html=True)
             if ph["cell_on_screen_px"][0] < 3:
                 st.caption("⚠ under 3 screen px per cell: cell-level faults will not be resolvable on this screen.")
