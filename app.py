@@ -1499,6 +1499,11 @@ span[data-baseweb="tag"] {{border-radius:0 !important; background:var(--line) !i
 [role="tab"][aria-selected="true"] {{background:var(--acc) !important; border-color:var(--acc) !important;}}
 [role="tab"][aria-selected="true"] p {{color:#14140f !important;}}
 [data-testid="stExpander"] summary p {{font-size:11px !important; letter-spacing:.12em; text-transform:uppercase; color:var(--acc) !important;}}
+[data-testid="stVerticalBlock"] {{gap:0.55rem;}}
+[data-testid="stNumberInput"] input {{background:#23271f !important; color:var(--ink) !important; -webkit-text-fill-color:var(--ink) !important; font-size:14px !important;}}
+[data-testid="stNumberInput"] button {{background:#2b3029 !important; color:var(--ink) !important;}}
+[data-testid="stPopover"] button {{border-radius:0 !important; background:transparent !important; border:1px solid var(--line) !important; color:var(--ink) !important; font-size:12px; letter-spacing:.08em;}}
+[data-testid="stWidgetLabel"] {{margin-bottom:-2px;}}
 .stNumberInput input {{padding-top:2px !important; padding-bottom:2px !important; min-height:30px;}}
 </style>""", unsafe_allow_html=True)
 
@@ -1514,7 +1519,7 @@ ss = st.session_state
 for k_, v_ in (("seed", 7), ("lseed", 3), ("mode", "Real farm"), ("loc", list(LOCATIONS)[0]), ("rows", 3), ("apr", 3),
                ("style", LAYOUT_STYLES[0]), ("mrows", 2), ("mcols", 2), ("irregular", True), ("grid", list(GRIDS)[0]),
                ("cellsz", list(CELL_SIZES)[0]), ("scen", "One"), ("palette", "Ironbow"), ("span", "Inspection"),
-               ("box", True), ("screen", "Campus LED wall"), ("tag_on", True), ("tag_cm", TAG_DEFAULT_CM["Campus LED wall"]),
+               ("box", True), ("box_fs", False), ("screen", "Campus LED wall"), ("tag_on", True), ("tag_cm", TAG_DEFAULT_CM["Campus LED wall"]),
                ("scr_w", 14.3), ("scr_h", 4.3), ("scr_rx", 5376), ("scr_ry", 1728), ("fixed_plan", None), ("fixed_name", "")):
     ss.setdefault(k_, v_)
 UI_KEYS = ["mode", "pid", "loc", "rows", "apr", "style", "mrows", "mcols", "irregular", "grid", "cellsz", "scen",
@@ -1572,86 +1577,82 @@ left, mid, right = st.columns([1.05, 3.4, 1.25], gap="medium")
 
 with left:
     with st.container(border=True):
-        sec("01 · SCENE")
-        mode = st.segmented_control("Source", ["Real farm", "Generative"], key="mode") or "Real farm"
-        if mode == "Real farm":
-            cat = photo_catalog()
-            if ss.get("pid") not in [c_["id"] for c_ in cat]:
-                ss.pid = cat[0]["id"]
-            pid = st.selectbox("Photo", [c_["id"] for c_ in cat], key="pid",
-                               format_func=lambda i: next(c_["name"] for c_ in cat if c_["id"] == i))
-            scene = load_real_scene(pid)
-        else:
-            pid = "generative"
-            loc = st.selectbox("Site", list(LOCATIONS), key="loc", format_func=lambda k: LOCATIONS[k][0])
-            g1, g2 = st.columns(2)
-            rows = g1.selectbox("Rows", [1, 2, 3, 4, 5, 6], key="rows")
-            apr = g2.selectbox("Arrays / row", [1, 2, 3, 4, 5, 6], key="apr")
-            style = st.selectbox("Layout", LAYOUT_STYLES, key="style")
-            g1, g2 = st.columns(2)
-            mrows = g1.selectbox("Table rows", [1, 2], key="mrows", format_func=lambda v: "single" if v == 1 else "double")
-            mcols = g2.selectbox("Modules / table", [1, 2, 3, 4, 6, 8], key="mcols")
-            g1, g2 = st.columns(2)
-            g1.selectbox("Cell grid", list(GRIDS), key="grid")
-            g2.selectbox("Cell size", list(CELL_SIZES), key="cellsz")
-            irregular = st.toggle("Irregular placement", key="irregular")
-            st.button("⟳ New layout", on_click=new_layout, width="stretch")
-            scene = gen_scene(loc, int(rows), int(apr), int(ss.lseed), irregular, style, int(mrows), int(mcols),
-                              (CW, CH), CELL_M, SCENE_VER)
+        LT1, LT2, LT3 = st.tabs(["Scene", "Faults", "Screen"])
+        with LT1:
+            mode = st.segmented_control("Source", ["Real farm", "Generative"], key="mode") or "Real farm"
+            if mode == "Real farm":
+                cat = photo_catalog()
+                if ss.get("pid") not in [c_["id"] for c_ in cat]:
+                    ss.pid = cat[0]["id"]
+                pid = st.selectbox("Photo", [c_["id"] for c_ in cat], key="pid",
+                                   format_func=lambda i: next(c_["name"] for c_ in cat if c_["id"] == i))
+                scene = load_real_scene(pid)
+            else:
+                pid = "generative"
+                loc = st.selectbox("Site", list(LOCATIONS), key="loc", format_func=lambda k: LOCATIONS[k][0])
+                style = st.selectbox("Layout", LAYOUT_STYLES, key="style")
+                g1, g2 = st.columns(2)
+                rows = g1.selectbox("Rows", [1, 2, 3, 4, 5, 6], key="rows")
+                apr = g2.selectbox("Arrays / row", [1, 2, 3, 4, 5, 6], key="apr")
+                mrows = g1.selectbox("Table", [1, 2], key="mrows", format_func=lambda v: "single row" if v == 1 else "double row")
+                mcols = g2.selectbox("Modules / table", [1, 2, 3, 4, 6, 8], key="mcols")
+                g1, g2 = st.columns(2)
+                g1.selectbox("Cell grid", list(GRIDS), key="grid", format_func=lambda k: k.split(" · ")[1])
+                g2.selectbox("Cell size", list(CELL_SIZES), key="cellsz", format_func=lambda k: k.split(" (")[0])
+                irregular = st.toggle("Irregular placement", key="irregular")
+                st.button("⟳ New layout", on_click=new_layout, width="stretch")
+                scene = gen_scene(loc, int(rows), int(apr), int(ss.lseed), irregular, style, int(mrows), int(mcols),
+                                  (CW, CH), CELL_M, SCENE_VER)
+            palette = st.segmented_control("Palette", ["Ironbow", "White-hot"], key="palette") or "Ironbow"
+            span_mode = st.segmented_control("Span", ["Inspection", "Auto"], key="span") or "Inspection"
         mods = scene["mods"]
         selectable = [i for i, m_ in enumerate(mods) if not m_.get("partial")]
 
-        sec("02 · FAULT")
-        scen = st.segmented_control("Scenario", ["One", "Random set", "RNG", "Healthy"], key="scen") or "One"
-        target, fault, severity = selectable[0], "None", "High"
-        if scen == "One":
-            fault = st.selectbox("Root cause", ["None"] + available, index=1,
-                                 format_func=lambda k: "— healthy array —" if k == "None" else NICE[k])
-            default_t = next((i for i in selectable if mods[i]["id"] in ("T03 R2-M8", "R2-M8")), selectable[len(selectable) // 2])
-            target = st.selectbox("Module", selectable, index=selectable.index(default_t), format_func=lambda i: mods[i]["id"])
-            severity = st.segmented_control("Severity", ["Low", "Medium", "High"], default="High") or "High"
-            plan = [(target, fault, severity)] if fault in CLASSES else []
-        elif scen == "RNG":
-            picked = st.pills("Faults to scatter", available, selection_mode="multi",
-                              default=["Shadowing", "Debris", "Soiling", "Cracking"], format_func=short)
-            picked = list(picked or [])
-            n_tot = st.slider("Number of faults", 1, 30, max(6, len(picked)))
-            n_pan = st.slider("Spread over panels", 1, n_tot, max(1, (n_tot + 1) // 2))
-            r_ = np.random.default_rng(int(ss.seed) + 41)
-            counts = {c_: 0 for c_ in picked}
-            for k_, c_ in enumerate(picked[:n_tot]):
-                counts[c_] += 1
-            for _ in range(max(0, n_tot - len(picked))):
-                if picked:
-                    counts[picked[int(r_.integers(len(picked)))]] += 1
-            severity = st.segmented_control("Severity", ["Low", "Medium", "High", "Mixed"], default="High") or "High"
-            plan = rng_plan(np.random.default_rng(int(ss.seed) + 29), selectable, int(n_pan), counts, severity)
-        elif scen == "Random set":
-            types = st.multiselect("Fault types", available, default=available, format_func=lambda k: NICE[k])
-            n_f = st.number_input("Number of faults", 1, 30, 6)
-            severity = st.segmented_control("Severity", ["Low", "Medium", "High", "Mixed"], default="High") or "High"
-            plan = random_plan(np.random.default_rng(int(ss.seed) + 17), selectable, int(n_f),
-                               types or available, severity)
-        else:
-            plan = []
-            st.caption("No faults anywhere: for counting false positives.")
-        if ss.fixed_plan is not None:                                  # a loaded scenario wins over the controls
-            plan = plan_from_json(ss.fixed_plan, mods)
-            st.markdown(f"<div class='cnt'>LOADED · {ss.fixed_name} · {len(plan)} fault(s), exact seed</div>",
-                        unsafe_allow_html=True)
-            st.button("✕ Use the controls again", on_click=clear_loaded, width="stretch")
-        elif ss.fixed_name.startswith("ERROR"):
-            st.error(ss.fixed_name)
-        if plan:
-            fault, target = plan[0][1], plan[0][0]
-        st.button("⟳ New sample", on_click=new_seed, width="stretch")
+        with LT2:
+            if ss.scen not in ("One", "RNG", "Healthy"):
+                ss.scen = "RNG"
+            scen = st.segmented_control("Scenario", ["One", "RNG", "Healthy"], key="scen") or "One"
+            target, fault, severity = selectable[0], "None", "High"
+            if scen == "One":
+                fault = st.selectbox("Root cause", ["None"] + available, index=1,
+                                     format_func=lambda k: "— healthy array —" if k == "None" else NICE[k])
+                default_t = next((i for i in selectable if mods[i]["id"] in ("T03 R2-M8", "R2-M8")), selectable[len(selectable) // 2])
+                target = st.selectbox("Module", selectable, index=selectable.index(default_t), format_func=lambda i: mods[i]["id"])
+                severity = st.segmented_control("Severity", ["Low", "Medium", "High"], default="High") or "High"
+                plan = [(target, fault, severity)] if fault in CLASSES else []
+            elif scen == "RNG":
+                picked = st.pills("Fault types", available, selection_mode="multi",
+                                  default=["Shadowing", "Debris", "Soiling", "Cracking"], format_func=short)
+                picked = list(picked or [])
+                g1, g2 = st.columns(2)
+                n_tot = g1.number_input("Faults", 1, 30, max(6, len(picked)))
+                n_pan = g2.number_input("On panels", 1, int(n_tot), max(1, (int(n_tot) + 1) // 2),
+                                        help="Equal to Faults = one fault per panel. Fewer = some panels get several.")
+                r_ = np.random.default_rng(int(ss.seed) + 41)
+                counts = {c_: 0 for c_ in picked}
+                for k_, c_ in enumerate(picked[:n_tot]):
+                    counts[c_] += 1
+                for _ in range(max(0, n_tot - len(picked))):
+                    if picked:
+                        counts[picked[int(r_.integers(len(picked)))]] += 1
+                severity = st.segmented_control("Severity", ["Low", "Medium", "High", "Mixed"], default="High") or "High"
+                plan = rng_plan(np.random.default_rng(int(ss.seed) + 29), selectable, int(n_pan), counts, severity)
+            else:
+                plan = []
+                st.caption("No faults anywhere: for counting false positives.")
+            if ss.fixed_plan is not None:                              # a loaded scenario wins over the controls
+                plan = plan_from_json(ss.fixed_plan, mods)
+                st.markdown(f"<div class='cnt'>LOADED · {ss.fixed_name} · {len(plan)} fault(s), exact seed</div>",
+                            unsafe_allow_html=True)
+                st.button("✕ Use the controls again", on_click=clear_loaded, width="stretch")
+            elif ss.fixed_name.startswith("ERROR"):
+                st.error(ss.fixed_name)
+            with st.popover("⇪ Load saved scenario", width="stretch"):
+                st.file_uploader("Scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
+            if plan:
+                fault, target = plan[0][1], plan[0][0]
 
-        sec("03 · DISPLAY")
-        palette = st.segmented_control("Palette", ["Ironbow", "White-hot"], key="palette") or "Ironbow"
-        span_mode = st.segmented_control("Span", ["Inspection", "Auto"], key="span") or "Inspection"
-        box = st.toggle("Mark faults in the preview", key="box")
-
-        with st.expander(f"Screen & AprilTag · {ss.screen}"):
+        with LT3:
             st.selectbox("Screen", list(SCREENS), key="screen", on_change=on_screen)
             custom = ss.screen == "Custom"
             g1, g2 = st.columns(2)
@@ -1666,9 +1667,7 @@ with left:
                 ss.tag_cm = tag_max
             st.number_input("Tag size (cm, black square edge)", 0.5, float(tag_max), key="tag_cm", step=0.5,
                             disabled=not tag_on)
-
-        with st.expander("Load a saved scenario"):
-            st.file_uploader("Load scenario (.json)", type=["json"], key="scn_file", on_change=load_scenario)
+        st.button("⟳ New sample", on_click=new_seed, width="stretch")
 
 gain = 1.0
 lut = IRONBOW if palette == "Ironbow" else GREY
@@ -1680,6 +1679,24 @@ info = infos[0] if infos else {}
 screen, geo = compose_screen(th, pv, disp, float(ss.tag_cm), tag_on)
 
 
+def marks_screen(img):
+    """Fault boxes on the screen frame (only when asked for, to check positions on the wall)."""
+    out = img.copy()
+    s = max(1.0, img.shape[1] / 2000)
+    for n_, f_ in enumerate(infos):
+        q = th_to_screen(geo, to_out(A, mods[f_["target"]]["quad"]))
+        x0, y0 = int(q[:, 0].min() - 4 * s), int(q[:, 1].min() - 4 * s)
+        x1, y1 = int(q[:, 0].max() + 4 * s), int(q[:, 1].max() + 4 * s)
+        cv2.rectangle(out, (x0, y0), (x1, y1), (0, 0, 0), int(5 * s))
+        cv2.rectangle(out, (x0, y0), (x1, y1), MARK, int(3 * s))
+        lab = f"F{n_ + 1} {short(f_['cls'])} | {mods[f_['target']]['id']}"
+        (tw, th_), _ = cv2.getTextSize(lab, cv2.FONT_HERSHEY_SIMPLEX, 0.7 * s, int(2 * s))
+        ty = y0 - 8 if y0 - th_ - 14 > 0 else y1 + th_ + 10
+        cv2.rectangle(out, (x0, ty - th_ - 6), (x0 + tw + 10, ty + 6), MARK, -1)
+        cv2.putText(out, lab, (x0 + 5, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.7 * s, (0, 0, 0), int(2 * s), cv2.LINE_AA)
+    return out
+
+
 def marks_only(img):
     out = img
     for n_, f_ in enumerate(infos):
@@ -1688,7 +1705,6 @@ def marks_only(img):
     return out
 
 
-th_show = marks_only(th) if box else th
 scene_name = (next(c_["name"] for c_ in photo_catalog() if c_["id"] == pid) if mode == "Real farm"
               else f"{LOCATIONS[loc][0]} · {rows}×{apr} arrays · {style}")
 scenario = {"tool": "PV Fault Lab", "version": 2, "scene": scene_name, "seed": int(ss.seed), "layout_seed": int(ss.lseed),
@@ -1711,7 +1727,11 @@ with mid:
     meta = {"scene": scene_name, "mode": mode, "seed": int(ss.seed), "layout_seed": int(ss.lseed), "scenario": scen,
             "healthy": len(infos) == 0, "palette": palette, "span_C": [round(lo, 2), round(hi, 2)]}
     ann = full_ground_truth(scene, A, gsd, infos, th.shape, meta, geo, gain)
-    fullscreen_button(screen)
+    c1, c2 = st.columns(2)
+    box = c1.toggle("Fault boxes (preview)", key="box")
+    box_fs = c2.toggle("Boxes in full screen too (checking only)", key="box_fs")
+    th_show = marks_only(th) if box else th
+    fullscreen_button(marks_screen(screen) if box_fs and infos else screen)
     d1, d2 = st.columns(2)
     d1.download_button("⬇ Ground truth + images (.zip)", data=export_zip(th, R, screen, ann, scenario),
                        file_name=f"pvlab_{pid}_seed{ss.seed}.zip", mime="application/zip", width="stretch")
@@ -1719,7 +1739,7 @@ with mid:
                        file_name=f"scenario_{pid}_seed{ss.seed}.json", mime="application/json", width="stretch")
     t_th, t_sc, t_rgb, t_b = st.tabs(["Thermal", "Screen output", "RGB", "Batch export"])
     with t_th:
-        st.markdown(f"<div class='mh'><span>PREVIEW{' · MARKS NOT ON SCREEN' if box else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
+        st.markdown(f"<div class='mh'><span>PREVIEW{' · BOXES NOT ON SCREEN' if box and not box_fs else ''}</span><span>{th.shape[1]}×{th.shape[0]} PX · "
                     f"SPAN {lo:.1f}–{hi:.1f} °C</span></div>", unsafe_allow_html=True)
         st.image(th_show, width="stretch")
     with t_sc:
@@ -1801,7 +1821,7 @@ with mid:
                         {"tool": "PV Fault Lab", "version": 2, "scene": sname, "seed": seed_i, "layout_seed": lseed_i,
                          "plan": plan_to_json(plan_i, sc["mods"]), "ui": {**{k: scenario["ui"][k] for k in
                          ("palette", "span", "screen", "scr_w", "scr_h", "scr_rx", "scr_ry", "tag_on", "tag_cm") if k in scenario["ui"]},
-                         **ui_, "scen": "Random set" if nf else "Healthy"}}, indent=1))
+                         **ui_, "scen": "RNG" if nf else "Healthy"}}, indent=1))
                     if scr_b:
                         sbx = []
                         for f in an["faults"]:
