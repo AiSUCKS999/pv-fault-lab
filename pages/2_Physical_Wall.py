@@ -56,34 +56,46 @@ with tabs[0]:
         scn["profile_name"], scn["profile"] = pick, copy.deepcopy(profiles[pick])
     P = scn["profile"]
     c1, c2, c3 = st.columns(3)
-    P["res_px"] = [c1.number_input("Output width (px)", 1, 20000, int(P["res_px"][0])),
-                   c1.number_input("Output height (px)", 1, 20000, int(P["res_px"][1]))]
-    P["screen_cm"] = [c2.number_input("Screen width (cm)", 0.0, 10000.0, float(P.get("screen_cm", [0, 0])[0])),
-                      c2.number_input("Screen height (cm)", 0.0, 10000.0, float(P.get("screen_cm", [0, 0])[1]))]
-    P["footprint_cm"] = [c3.number_input("Rendered image footprint width (cm)", 0.0, 10000.0, float(P.get("footprint_cm", [0, 0])[0])),
-                         c3.number_input("Rendered image footprint height (cm)", 0.0, 10000.0, float(P.get("footprint_cm", [0, 0])[1]))]
-    d1, d2, d3 = st.columns(3)
-    P["px_per_cm"] = [d1.number_input("Horizontal px/cm", 0.01, 1000.0, float(P["px_per_cm"][0]), format="%.4f"),
-                      d2.number_input("Vertical px/cm", 0.01, 1000.0, float(P["px_per_cm"][1]), format="%.4f")]
-    if d3.button("Set px/cm from footprint") and all(P["footprint_cm"]):
-        P["px_per_cm"] = [round(P["res_px"][0] / P["footprint_cm"][0], 4), round(P["res_px"][1] / P["footprint_cm"][1], 4)]
-        P["source"] = "from measured footprint"
-        st.rerun()
-    P["settings"] = st.text_input("Display settings when calibrated (resolution, scaling, zoom, stretch)", P.get("settings", ""))
+    P["res_px"] = [c1.number_input("Source width (px)", 1, 20000, int(P["res_px"][0])),
+                   c1.number_input("Source height (px)", 1, 20000, int(P["res_px"][1]))]
+    ws = P.get("wall_size_m") or [0.0, 0.0]
+    P["wall_size_m"] = [c2.number_input("Full wall width (m)", 0.0, 100.0, float(ws[0]), format="%.3f"),
+                        c2.number_input("Full wall height (m)", 0.0, 100.0, float(ws[1]), format="%.3f")]
+    P["px_per_cm"] = [c3.number_input("Measured source px/cm X", 0.01, 1000.0, float(P["px_per_cm"][0]), format="%.4f"),
+                      c3.number_input("Measured source px/cm Y", 0.01, 1000.0, float(P["px_per_cm"][1]), format="%.4f")]
+    st.markdown("**Visible raster viewport on the wall** (measured from the wall's top-left corner, metres)")
+    has_vp = st.checkbox("Viewport measured", P.get("viewport_m") is not None)
+    if has_vp:
+        vp = P.get("viewport_m") or [0.0, 0.0] + W.implied_raster_m(P)
+        v1, v2, v3, v4 = st.columns(4)
+        P["viewport_m"] = [v1.number_input("left (m)", -10.0, 100.0, float(vp[0]), format="%.4f"),
+                           v2.number_input("top (m)", -10.0, 100.0, float(vp[1]), format="%.4f"),
+                           v3.number_input("width (m)", 0.001, 100.0, float(vp[2]), format="%.4f"),
+                           v4.number_input("height (m)", 0.001, 100.0, float(vp[3]), format="%.4f")]
+    else:
+        P["viewport_m"] = None
+    P["settings"] = st.text_input("Display settings when measured (processor, source resolution, player, scaling)",
+                                  P.get("settings", ""))
     P["source"] = st.text_input("Source of the px/cm values", P.get("source", ""))
-    st.info(P.get("note", "px/cm values are valid only while the output resolution and display settings stay unchanged."))
-    st.markdown("**Is the display still set up the same way?**")
-    e1, e2, e3 = st.columns(3)
-    now_res = [e1.number_input("Current output width (px)", 1, 20000, int(P["res_px"][0]), key="now_rx"),
-               e1.number_input("Current output height (px)", 1, 20000, int(P["res_px"][1]), key="now_ry")]
-    now_fp = [e2.number_input("Current footprint width (cm)", 0.0, 10000.0, float(P["footprint_cm"][0]), key="now_fw"),
-              e2.number_input("Current footprint height (cm)", 0.0, 10000.0, float(P["footprint_cm"][1]), key="now_fh")]
-    now_set = e3.text_input("Current display settings", P.get("settings", ""), key="now_set")
-    warns = W.check_display(P, now_res, now_fp, now_set)
-    for w in warns:
-        st.warning(w)
-    if not warns:
-        st.success(f"Profile consistent. Fingerprint {W.profile_fingerprint(P)}.")
+    ir = W.implied_raster_m(P)
+    st.caption(f"px/cm imply a full raster of {ir[0]:.3f} × {ir[1]:.3f} m "
+               f"({10 / P['px_per_cm'][0]:.4f} × {10 / P['px_per_cm'][1]:.4f} mm per source px). "
+               "The mapping is never derived from the wall's outer size.")
+    status, errs, wrn = W.check_calibration(P)
+    for e_ in errs:
+        st.error(e_)
+    for w_ in wrn:
+        st.warning(w_)
+    if status == "consistent":
+        st.success(f"Calibration consistent · fingerprint {W.profile_fingerprint(P)}")
+    else:
+        st.info(f"Calibration status: **{status}**. Scenes can be rendered for testing but are marked NOT commissioned.")
+    e1, e2 = st.columns(2)
+    now_res = [e1.number_input("Current source width (px)", 1, 20000, int(P["res_px"][0]), key="now_rx"),
+               e1.number_input("Current source height (px)", 1, 20000, int(P["res_px"][1]), key="now_ry")]
+    now_set = e2.text_input("Current display settings", P.get("settings", ""), key="now_set")
+    for w_ in W.check_display(P, now_res, now_set):
+        st.warning(w_)
     n1, n2 = st.columns([3, 1])
     newname = n1.text_input("Save as profile", scn["profile_name"])
     if n2.button("Save profile"):
@@ -130,15 +142,19 @@ with tabs[2]:
     p1, p2, p3 = st.columns(3)
     Pn["width_cm"] = p1.number_input("Panel long side (cm)", 1.0, 500.0, float(max(Pn["width_cm"], Pn["height_cm"])))
     Pn["height_cm"] = p1.number_input("Panel short side (cm)", 1.0, 500.0, float(min(Pn["width_cm"], Pn["height_cm"])))
-    Pn["orientation"] = p2.radio("Orientation", ["horizontal", "vertical"], index=0 if Pn["orientation"] == "horizontal" else 1,
-                                 horizontal=True)
+    Pn["orientation"] = p2.radio("Orientation", ["landscape", "portrait"],
+                                 index=0 if W._orient(Pn) == "landscape" else 1, horizontal=True)
+    rm = Pn.get("real_module_m", [2.0, 1.0])
+    Pn["real_module_m"] = [p2.number_input("Real-farm module long side (m, metadata)", 0.1, 5.0, float(rm[0])),
+                           p2.number_input("Real-farm module short side (m, metadata)", 0.1, 5.0, float(rm[1]))]
     Pn["cells_long"] = int(p3.number_input("Cells along the long side", 6, 30, int(Pn["cells_long"])))
     Pn["cells_short"] = int(p3.number_input("Cells along the short side (>= 6)", 6, 20, int(Pn["cells_short"])))
     t1, t2, t3 = st.columns(3)
     T["enabled"] = t1.toggle("AprilTag 36h11 · ID 0", T.get("enabled", True))
     T["black_cm"] = t1.number_input("Tag black square (cm)", 1.0, 500.0, float(T["black_cm"]))
     T["gap_cm"] = t2.number_input("Gap tag → farm (cm)", 0.0, 500.0, float(T.get("gap_cm", 25.0)))
-    T["quiet_cells"] = int(t2.number_input("Extra white quiet cells around the ring", 0, 4, int(T.get("quiet_cells", 1))))
+    T["margin_cm"] = t2.number_input("Tag white margin around the black square (cm)", 0.0, 200.0,
+                                     float(T.get("margin_cm", 15.0)))
     preset = t3.selectbox("Layout preset", ["Keep", "Campus 3 x 4", "Continuous rows", "Separated left/right blocks",
                                             "Unequal rows"])
     presets = {"Campus 3 x 4": [[4], [4], [4]], "Continuous rows": [[12], [12]],
@@ -158,6 +174,8 @@ with tabs[2]:
                       g2.number_input("Margin y (cm)", 0.0, 1000.0, float(L["margin_cm"][1]))]
     L["vertical"] = g3.radio("Vertical placement", ["center", "top"], index=0 if L.get("vertical") == "center" else 1)
     L["horizontal"] = g3.radio("Horizontal placement", ["center", "left"], index=0 if L.get("horizontal", "center") == "center" else 1)
+    L["clip_mode"] = g3.radio("If it does not fit", ["refuse", "crop"], index=0 if L.get("clip_mode", "refuse") == "refuse" else 1,
+                              help="crop keeps panels cut by the raster edge as partial (reported with visibility); never shrinks")
     (pwc, phc), (pw, ph) = W._panel_px(scn)
     kx, ky = scn["profile"]["px_per_cm"]
     s = scn["model_scale"]
@@ -166,7 +184,10 @@ with tabs[2]:
                 f"{W.cm2px(T['black_cm'] * s, ky)} px**")
     try:
         geo = W.plan_layout(scn)
-        st.success(f"Fits: {len(geo['panels'])} panels, farm area {geo['farm_bbox'][2] - geo['farm_bbox'][0]} × "
+        if geo["fit_problems"]:
+            st.warning("Cropped: " + " ".join(geo["fit_problems"]) + f" Partial: "
+                       f"{sum(1 for p in geo['panels'] if p['visibility'] < 1)}, off-screen: {len(geo['hidden_panels'])}.")
+        st.success(f"Panels on screen: {len(geo['panels'])}, farm area {geo['farm_bbox'][2] - geo['farm_bbox'][0]} × "
                    f"{geo['farm_bbox'][3] - geo['farm_bbox'][1]} px on a {geo['res'][0]} × {geo['res'][1]} px display.")
     except ValueError as e:
         st.error(str(e))
@@ -218,36 +239,36 @@ with tabs[4]:
     out = ss.get("wall_out")
     if out:
         v = out["validation"]
-        (st.success if v["passed"] else st.error)("All checks passed." if v["passed"] else "Some checks failed: not exportable.")
+        (st.success if v["passed"] else st.error)("All geometry checks passed." if v["passed"] else
+                                                  "Some geometry checks failed: not exportable.")
+        if not v["commissioned"]:
+            st.warning(f"Calibration {v['calibration_status']}: exports are marked NOT commissioned.")
         with st.expander("Checks"):
             for c in v["checks"]:
-                st.write(("✅ " if c["ok"] else "❌ ") + c["check"] + (f" — {c['detail']}" if c["detail"] else ""))
-        view = st.radio("Preview", ["clean (what the wall shows)", "annotated (evaluation only)"], horizontal=True)
-        img = out["clean"] if view.startswith("clean") else out["annotated"]
+                st.write(("✅ " if c["ok"] else ("⚠️ " if not c.get("blocking", True) else "❌ ")) + c["check"] +
+                         (f" — {c['detail']}" if c["detail"] else ""))
+        view = st.radio("Preview", ["screen (what the wall shows)", "annotated (evaluation only)"], horizontal=True)
+        img = out["screen"] if view.startswith("screen") else out["annotated"]
         RX, RY = img.shape[1], img.shape[0]
         kx_, ky_ = out["scenario"]["profile"]["px_per_cm"]
         prev = cv2.resize(img, (1600, max(1, int(round(1600 * RY / RX * kx_ / ky_)))), interpolation=cv2.INTER_AREA)
-        st.image(cv2.cvtColor(prev, cv2.COLOR_BGR2RGB), caption="Preview drawn with physical proportions (pixels are not square on the wall)")
+        st.image(cv2.cvtColor(prev, cv2.COLOR_BGR2RGB), caption="Preview with physical proportions (source pixels are not square on the wall)")
         if v["passed"]:
-            folder = os.path.join(ROOT, "wall_scenarios", name)
-            if st.button("Export to wall_scenarios/" + name):
-                W.export(out, folder)
-                st.success("Written: " + folder)
-            mem = io.BytesIO()
-            with zipfile.ZipFile(mem, "w", zipfile.ZIP_DEFLATED) as z:
-                z.writestr("clean.png", cv2.imencode(".png", out["clean"])[1].tobytes())
-                z.writestr("annotated.png", cv2.imencode(".png", out["annotated"])[1].tobytes())
-                z.writestr("ground_truth.json", json.dumps(out["gt"], indent=1))
-                z.writestr("scenario.json", json.dumps(out["scenario"], indent=2))
-                z.writestr("labels_yolo.txt", out["labels"])
-                z.writestr("validation.json", json.dumps(v, indent=1))
-            st.download_button("⬇ Download all files (.zip)", mem.getvalue(), f"{name}.zip", "application/zip")
-            png = base64.b64encode(cv2.imencode(".png", out["clean"])[1].tobytes()).decode()
+            scn["scene_name"] = name
+            out["scenario"]["scene_name"] = name
+            allow = st.checkbox("Allow export with a provisional / conflicting calibration (testing only)", not v["commissioned"])
+            if st.button("Export live + full archives to wall_scenarios/" + name):
+                try:
+                    paths = W.export(out, os.path.join(ROOT, "wall_scenarios", name), allow_provisional=allow)
+                    st.success("Written: " + ", ".join(paths.values()))
+                except RuntimeError as e:
+                    st.error(str(e))
+            png = base64.b64encode(cv2.imencode(".png", out["screen"])[1].tobytes()).decode()
             components.html(f"""
 <style>body{{margin:0}} #f{{display:none}} #f:fullscreen{{display:block;background:#000;cursor:none}}
 #f img{{width:{RX}px;height:{RY}px;image-rendering:pixelated;display:block}}</style>
 <button onclick="document.getElementById('f').requestFullscreen()" style="padding:8px 14px">
-⛶ Full screen · clean image only · {RX}×{RY}</button>
+⛶ Full screen · screen.png only · {RX}×{RY}</button>
 <div id=f><img src="data:image/png;base64,{png}"></div>""", height=50)
-            st.caption("Full screen shows clean.png pixel for pixel. The display must run at exactly "
-                       f"{RX} × {RY} with browser zoom 100 % and OS scaling as when calibrated.")
+            st.caption(f"Full screen shows screen.png pixel for pixel. The display must run at exactly {RX} × {RY}, "
+                       "browser zoom 100 %, OS scaling and player settings as when calibrated.")
